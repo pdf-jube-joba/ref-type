@@ -86,6 +86,8 @@ def main(argv=None):
             command.set_defaults(command=None)
             if action == "cache":
                 command.add_argument("--depth", type=int, default=8)
+                command.add_argument("--scenario", choices=("package-graphs", "sibling-edit"),
+                                     default="package-graphs", help="choose a cache workload")
             elif action == "scaling":
                 configure_scaling(command)
             else:
