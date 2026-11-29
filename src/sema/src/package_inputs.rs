@@ -5,7 +5,7 @@ use project::{
     package_loader::{PackageInfo, PackageInstanceId},
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
@@ -120,6 +120,56 @@ pub(crate) fn inputs(
         });
     }
     result
+}
+
+pub(crate) fn local_module_keys(
+    snapshot: &SourceSnapshot,
+    package: &PackageInfo,
+    input: &PackageInput,
+    graph: &crate::graph::ModuleGraph<'_>,
+    keys: &mut [Fingerprint],
+) {
+    let mut context = Input::default();
+    context.field(0, b"ref-type.local-module");
+    context.path(1, &package.instance.0);
+    for dependency in &input.dependencies {
+        context.field(2, dependency.name.as_bytes());
+        context.path(3, &dependency.instance.0);
+        context.field(4, &dependency.key);
+    }
+    let root = package.directory.join("src/root.ref");
+    context.path(5, &snapshot.identity(&root));
+    if let Some(digest) = snapshot.content_digest(&root) {
+        context.field(6, &digest);
+    }
+    let mut files = BTreeMap::new();
+    for (i, unit) in graph
+        .units
+        .iter()
+        .enumerate()
+        .filter(|(_, unit)| unit.path[0] == package.name)
+    {
+        let mut sources = Input::default();
+        for source in unit.module.source.iter().chain(&unit.module.header_source) {
+            sources.path(1, &snapshot.identity(&source.id.0));
+            if let Some(digest) = snapshot.content_digest(&source.id.0) {
+                sources.field(2, &digest);
+            }
+        }
+        files.insert(i, sources.finish());
+    }
+    let context = context.finish();
+    for &i in files.keys() {
+        let mut input = Input::default();
+        input.field(0, &context);
+        input.field(1, &keys[i]);
+        for dependency in graph.closure([i]) {
+            if let Some(file) = files.get(&dependency) {
+                input.field(2, file);
+            }
+        }
+        keys[i] = input.finish();
+    }
 }
 
 /// Paths are package-relative logical module paths, with repeated occurrences

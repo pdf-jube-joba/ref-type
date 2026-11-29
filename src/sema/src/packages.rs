@@ -17,6 +17,8 @@ struct PackageState<'a> {
     key: Fingerprint,
     indices: BTreeSet<usize>,
     results: Option<Vec<ModuleResult>>,
+    independent: BTreeMap<usize, ModuleResult>,
+    scoped: bool,
     manifest: Option<StoreManifest>,
     force: bool,
 }
@@ -63,6 +65,27 @@ impl Database {
             .enumerate()
             .map(|(i, p)| (p.name.as_str(), i))
             .collect();
+        let mut module_keys = module_keys.to_vec();
+        let scoped = modules.last().map(|m| m.name.0.as_str()).filter(|name| {
+            packages.len() > 1
+                && local_packages.contains(*name)
+                && graph
+                    .units
+                    .iter()
+                    .enumerate()
+                    .all(|(i, unit)| unit.path[0] != *name || requested.contains(&i))
+        });
+        if let Some(name) = scoped {
+            let index = by_name[name];
+            crate::package_inputs::local_module_keys(
+                snapshot,
+                &packages[index],
+                &inputs[index],
+                graph,
+                &mut module_keys,
+            );
+        }
+        let module_keys = module_keys.as_slice();
         let mut states = Vec::new();
         for module in &modules {
             let package = *by_name.get(module.name.0.as_str())?;
@@ -93,6 +116,8 @@ impl Database {
                 key,
                 indices,
                 results: None,
+                independent: BTreeMap::new(),
+                scoped: scoped == Some(module.name.0.as_str()),
                 manifest: None,
                 force,
             };
@@ -128,6 +153,33 @@ impl Database {
             })
         {
             return None;
+        }
+        if let Some(state) = states.last_mut()
+            && state.scoped
+            && state.results.is_none()
+            && !state.force
+            && !options.collect_statistics
+        {
+            let hits: BTreeMap<_, _> = state
+                .indices
+                .iter()
+                .filter_map(|&index| {
+                    let result = self.checked.get(&module_keys[index])?;
+                    (result.path == graph.units[index].path
+                        && result.status == ModuleStatus::Verified)
+                        .then(|| (index, result.as_ref().clone()))
+                })
+                .collect();
+            let needed = graph.closure(
+                requested
+                    .iter()
+                    .copied()
+                    .filter(|index| !hits.contains_key(index)),
+            );
+            state.independent = hits
+                .into_iter()
+                .filter(|(index, _)| !needed.contains(index))
+                .collect();
         }
         progress.skip_cached();
         let forced_paths: BTreeSet<_> = states

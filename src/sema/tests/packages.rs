@@ -501,3 +501,208 @@ fn expanding_a_request_keeps_completed_declarations() {
     assert_eq!(expanded, fresh.check(&snapshot));
     assert_eq!(first + additional, fresh.stats().checked_steps);
 }
+
+fn sibling_project() -> SourceSnapshot {
+    let mut snapshot = project("app").with_file(
+        "/virtual/app/src/root.ref",
+        r"\module Shared; \module Left; \module Right;",
+    );
+    snapshot.insert(
+        "/virtual/app/src/Shared.ref",
+        r"\import base.Core[] \as B;
+          \inductive Two: \Set := | a: Two | b: Two;
+          \module Pick(x: Two) { \macro chosen() := x; }
+          \definition shared: B.Unit := B.Unit::unit;",
+    );
+    for (name, value) in [("Left", "a"), ("Right", "b")] {
+        snapshot.insert(
+            format!("/virtual/app/src/{name}.ref"),
+            format!(
+                r"\import \root.Shared[] \as S;
+                \import S.Pick[x := S.Two::{value}] \as V;
+                \use V.chosen;
+                \definition law: chosen!{{}} = S.Two::{value} := \refl(S.Two::{value});
+                \definition id[x: S.Two]: S.Two := x;
+                \infer id;"
+            ),
+        );
+    }
+    snapshot
+}
+
+#[test]
+fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
+    let snapshot = sibling_project();
+    for name in ["Left", "Right"] {
+        let cache = Cache::new();
+        let initial = Database::with_cache(&cache.0).check(&snapshot);
+        assert!(initial.is_success(), "{initial:?}");
+        assert_eq!(initial, clean(&snapshot));
+        let path = format!("/virtual/app/src/{name}.ref");
+        let edited = snapshot.with_file(
+            &path,
+            snapshot
+                .source(&path)
+                .unwrap()
+                .text
+                .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
+        );
+        let mut resumed = Database::with_cache(&cache.0);
+        let result = resumed.check(&edited);
+        assert_eq!(result, clean(&edited), "{name}");
+        assert_eq!(
+            resumed.stats().checked_modules,
+            1,
+            "{name}: {:?}",
+            resumed.stats()
+        );
+        assert!(
+            resumed.stats().environment_hits >= 2,
+            "{name}: {:?}",
+            resumed.stats()
+        );
+
+        let (old, new) = if name == "Left" {
+            ("a", "b")
+        } else {
+            ("b", "a")
+        };
+        let broken = edited.with_file(
+            &path,
+            edited.source(&path).unwrap().text.replace(
+                &format!("Pick[x := S.Two::{old}]"),
+                &format!("Pick[x := S.Two::{new}]"),
+            ),
+        );
+        let rejected = Database::with_cache(&cache.0).check(&broken);
+        assert!(!rejected.is_success());
+        assert_eq!(rejected.diagnostics, clean(&broken).diagnostics);
+    }
+}
+
+#[test]
+fn unavailable_module_environments_recheck_the_shared_prefix() {
+    use sema::artifact_store::{ArtifactStore, ObjectKind, StoreManifest};
+    let snapshot = sibling_project();
+    for mode in [
+        "missing",
+        "truncated",
+        "wrong-context",
+        "missing-object",
+        "wrong-graph",
+    ] {
+        let cache = Cache::new();
+        assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
+        let store = ArtifactStore::new(&cache.0);
+        let mut affected = 0;
+        for path in cache_files(&cache, "artifacts") {
+            let data = fs::read(&path).unwrap();
+            let mut manifest: StoreManifest =
+                sema::artifact_store::deserialize(&data[40..]).unwrap();
+            if !manifest
+                .environment
+                .as_ref()
+                .is_some_and(|o| o.kind == ObjectKind::Environment)
+            {
+                continue;
+            }
+            affected += 1;
+            if mode == "missing" {
+                fs::remove_file(path).unwrap();
+            } else if mode == "truncated" {
+                fs::write(path, b"truncated").unwrap();
+            } else if mode == "missing-object" {
+                let digest: String = manifest
+                    .environment
+                    .unwrap()
+                    .digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                fs::remove_file(cache.0.join("objects").join(&digest[..2]).join(digest)).unwrap();
+            } else if mode == "wrong-graph" {
+                manifest.graph.push(manifest.environment.clone().unwrap());
+                store.publish(&manifest).unwrap();
+            } else {
+                manifest.input = [0; 32];
+                store.publish(&manifest).unwrap();
+            }
+        }
+        assert_eq!(affected, 1);
+        let path = "/virtual/app/src/Left.ref";
+        let edited = snapshot.with_file(
+            path,
+            snapshot
+                .source(path)
+                .unwrap()
+                .text
+                .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
+        );
+        let mut db = Database::with_cache(&cache.0);
+        assert_eq!(db.check(&edited), clean(&edited), "{mode}");
+        assert!(db.stats().checked_modules >= 3, "{mode}: {:?}", db.stats());
+    }
+}
+
+#[test]
+fn interrupted_sibling_batch_resumes_after_the_shared_environment() {
+    let cache = Cache::new();
+    let mut snapshot = sibling_project();
+    assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
+    for name in ["Left", "Right"] {
+        let file = format!("/virtual/app/src/{name}.ref");
+        let edited = snapshot
+            .source(&file)
+            .unwrap()
+            .text
+            .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q");
+        snapshot.insert(file, edited);
+    }
+    interrupted(&cache, &snapshot, "app.Left");
+    let mut db = Database::with_cache(&cache.0);
+    assert_eq!(db.check(&snapshot), clean(&snapshot));
+    assert_eq!(db.stats().checkpoint_hits, 1);
+    assert_eq!(db.stats().checked_modules, 1);
+}
+
+#[test]
+fn composed_sibling_results_feed_a_new_consumer_and_respect_load_order() {
+    let cache = Cache::new();
+    let original = sibling_project();
+    assert!(Database::with_cache(&cache.0).check(&original).is_success());
+    let path = "/virtual/app/src/Left.ref";
+    let edited = original.with_file(
+        path,
+        original
+            .source(path)
+            .unwrap()
+            .text
+            .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
+    );
+    assert_eq!(
+        Database::with_cache(&cache.0).check(&edited),
+        clean(&edited)
+    );
+    let mut consumer = SourceSnapshot::new("/virtual/client");
+    for (path, source) in edited.files() {
+        consumer.insert(path, source.text.clone());
+    }
+    consumer.insert(
+        "/virtual/client/ref.toml",
+        "[package]\nname='client'\n[dependencies]\napp={path='../app'}",
+    );
+    consumer.insert(
+        "/virtual/client/src/root.ref",
+        r"\module Main { \import app.Right[] \as R; \infer R.law; }",
+    );
+    let actual = Database::with_cache(&cache.0).check(&consumer);
+    assert!(actual.is_success(), "{actual:?}");
+    assert_eq!(actual, clean(&consumer));
+    let reordered = edited.with_file(
+        "/virtual/app/src/root.ref",
+        r"\module Shared; \module Right; \module Left;",
+    );
+    let mut db = Database::with_cache(&cache.0);
+    assert_eq!(db.check(&reordered), clean(&reordered));
+    assert!(db.stats().checked_modules >= 4);
+}
