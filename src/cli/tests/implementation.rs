@@ -678,3 +678,93 @@ fn native_check_detects_captured_input_changes_after_starting() {
         output_details(&output)
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("ref.toml", "[workspace]\npackages=['app']");
+    fixture.write(
+        "app/ref.toml",
+        "[package]\nname='app'\n[dependencies]\nbase={path='../base'}",
+    );
+    fixture.write("base/ref.toml", "[package]\nname='base'");
+    fixture.write(
+        "base/src/root.ref",
+        r"\module Core { \definition True: \Prop := \forall (P: \Prop) -> P -> P; }",
+    );
+    fixture.write(
+        "app/src/root.ref",
+        r"\module Left; \module Right; \module User;",
+    );
+    fixture.write(
+        "app/src/Right.ref",
+        r"\import base.Core[] \as B; \definition id[x: B.True]: B.True := x;",
+    );
+    fixture.write(
+        "app/src/User.ref",
+        r"\import \root.Left[] \as L; \definition id[x: L.P]: L.P := x;",
+    );
+    let left = "app/src/Left.ref";
+    fixture.write(
+        left,
+        r"\import base.Core[] \as B; \definition P: \Prop := B.True;",
+    );
+    let check = |cache: &str| {
+        fixture.check_with_report(
+            &fixture.0,
+            &["--cache-dir", cache, "--diagnostics", "compact"],
+        )
+    };
+    let (cold, report) = check("cache");
+    assert!(cold.status.success(), "{}", output_details(&cold));
+    let paths = |value: &serde_json::Value| {
+        let mut paths: Vec<Vec<String>> = serde_json::from_value(value.clone()).unwrap();
+        paths.sort();
+        paths
+    };
+    let verified = paths(&report["verified_modules"]);
+    assert_eq!(
+        verified,
+        paths(&serde_json::json!([
+            ["app"],
+            ["app", "Left"],
+            ["app", "Right"],
+            ["app", "User"],
+            ["base"],
+            ["base", "Core"]
+        ]))
+    );
+    let (_, warm) = check("cache");
+    assert_eq!(warm["checked_modules"], serde_json::json!([]));
+    fixture.write(
+        left,
+        r"\import base.Core[] \as B; \definition P: \Prop := \forall (A: \Prop) -> A;",
+    );
+    let (edited, report) = check("cache");
+    assert!(edited.status.success(), "{}", output_details(&edited));
+    assert_eq!(
+        report["checked_modules"],
+        serde_json::json!([["app", "Left"], ["app", "User"]])
+    );
+    assert_eq!(paths(&report["verified_modules"]), verified);
+    fixture.write(
+        left,
+        r"\import base.Core[] \as B; \definition P: \Prop := B.True;",
+    );
+    fixture.write(
+        "app/src/User.ref",
+        r"\import \root.Left[] \as L; \definition witness: L.P := \fun (A: \Prop)(a: A) => a;",
+    );
+    assert!(check("cache").0.status.success());
+    fixture.write(
+        left,
+        r"\import base.Core[] \as B; \definition P: \Prop := \forall (A: \Prop) -> A;",
+    );
+    let (warm, report) = check("cache");
+    let (empty, clean) = check("empty");
+    assert!(!warm.status.success() && !empty.status.success());
+    assert_eq!(report["outcome"], "rejected");
+    assert_eq!(clean["outcome"], "rejected");
+    assert_eq!(warm.stderr, empty.stderr);
+}

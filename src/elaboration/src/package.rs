@@ -128,13 +128,62 @@ impl PackageChecker {
         module: &Module,
         selected: &BTreeSet<Vec<String>>,
     ) -> Result<(), crate::Diagnostic> {
+        self.resolve_selection(module, selected).map(drop)
+    }
+
+    pub fn resolve_selection(
+        &mut self,
+        module: &Module,
+        selected: &BTreeSet<Vec<String>>,
+    ) -> Result<resolve::Project, crate::Diagnostic> {
         self.workspace.release_resolution_tables();
         let project = self
             .resolution
             .append_selected(module, Some(selected))
             .map_err(crate::Diagnostic::resolution)?;
         self.steps = project.order.len();
-        Ok(())
+        Ok(project)
+    }
+
+    pub fn visit_source_dependencies(&self, mut visit: impl FnMut(&[String], &[String])) {
+        self.resolution.visit_source_dependencies(&mut visit);
+        for reference in &self.workspace.analysis().references {
+            visit(&reference.module, &reference.target_module);
+        }
+    }
+
+    pub fn complete_prefix(&self) -> Option<usize> {
+        (!self.pending
+            && self.completed.len() == self.resolution.order().len()
+            && self.checkpoint_position() == self.completed.len())
+        .then_some(self.completed.len())
+    }
+
+    pub fn checked_environment(&self) -> Option<postcard::Result<Vec<u8>>> {
+        self.complete_prefix()?;
+        Some(crate::checkpoint::serialize(&self.workspace))
+    }
+
+    pub fn restore_checked_environment(&mut self, start: usize, bytes: &[u8]) -> bool {
+        let end = self.resolution.order().len();
+        if self.pending
+            || self.completed.len() != start
+            || self.checkpoint_position() != start
+            || end <= start
+        {
+            return false;
+        }
+        let Some(restored) = Checker::restore_environment(bytes) else {
+            return false;
+        };
+        self.workspace = restored.workspace;
+        self.workspace
+            .restore_artifact_analysis(&self.resolution.references());
+        let checked = (start..end).collect();
+        self.resolution.retire_checked_bodies(&checked);
+        self.completed.extend(checked);
+        self.steps = end;
+        true
     }
 
     /// Live shared syntax retained by this checker, excluding source snapshots.

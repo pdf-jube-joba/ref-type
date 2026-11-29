@@ -4,6 +4,9 @@ use crate::graph_store::GraphPages;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+#[path = "module_prefix.rs"]
+mod module_prefix;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Metadata {
     key: Fingerprint,
@@ -470,11 +473,13 @@ impl PackageRun<'_, '_> {
         let request = crate::cache::fingerprint(
             &artifact_store::serialize(&(b"session-request", request_parts)).ok()?,
         );
-        let wanted = self.graph.closure(
-            states
+        let wanted = self.graph.closure(states.iter().flat_map(|state| {
+            state
+                .indices
                 .iter()
-                .flat_map(|state| state.indices.iter().copied()),
-        );
+                .copied()
+                .filter(|index| !state.independent.contains_key(index))
+        }));
         let forced = states
             .iter()
             .filter(|state| state.force && state.results.is_none())
@@ -489,6 +494,7 @@ impl PackageRun<'_, '_> {
         let mut saved_position = checker.checkpoint_position();
         let mut entered_local = false;
         let mut step_modules = Vec::new();
+        let mut batches = Vec::new();
         for root in &roots {
             let selected: BTreeSet<_> = wanted
                 .iter()
@@ -498,6 +504,23 @@ impl PackageRun<'_, '_> {
             if selected.is_empty() {
                 continue;
             }
+            if let Some(state) = states.last()
+                && state.scoped
+                && !state.force
+                && !self.options.collect_statistics
+                && self.database.disk.is_some()
+                && state.module.name == root.name
+                && let Some(prefix) = self.common_prefix(&state.indices)
+                && prefix.is_subset(&selected)
+                && prefix != selected
+            {
+                batches.push((root, prefix.clone(), true));
+                batches.push((root, selected.difference(&prefix).copied().collect(), false));
+            } else {
+                batches.push((root, selected, false));
+            }
+        }
+        for (root, mut selected, common_prefix) in batches {
             if selected
                 .iter()
                 .all(|&i| metadata.coverage.contains(&self.graph.units[i].path))
@@ -525,12 +548,64 @@ impl PackageRun<'_, '_> {
                     &mut metadata,
                 )?;
             }
-            let paths: BTreeSet<_> = selected
+            let mut preparation_error = None;
+            if !common_prefix
+                && let Some(state) = states.last_mut()
+                && state.module.name == root.name
+                && !state.independent.is_empty()
+            {
+                let full = state
+                    .indices
+                    .iter()
+                    .map(|&i| self.graph.units[i].path.clone())
+                    .collect();
+                match checker.append_resolution_selected(root, &full) {
+                    Ok(()) => {
+                        metadata.syntax.extend(full);
+                        self.validate_independent(state, &checker, &mut selected);
+                        selected
+                            .retain(|&i| !metadata.coverage.contains(&self.graph.units[i].path));
+                    }
+                    Err(error) => {
+                        state.independent.clear();
+                        preparation_error = Some(error);
+                    }
+                }
+            }
+            let mut paths: BTreeSet<_> = selected
                 .iter()
                 .map(|&i| self.graph.units[i].path.clone())
                 .collect();
             let mut did = BTreeSet::new();
             let mut remaining = BTreeMap::<usize, usize>::new();
+            let prefix = if common_prefix
+                && !checker.has_resolution(&root.name.0)
+                && let Some(start) = checker.complete_prefix()
+            {
+                match checker.resolve_selection(root, &paths) {
+                    Ok(project) => self
+                        .module_environment_key(&project, &metadata, &selected, start)
+                        .map(|key| (key, start, project.order.len())),
+                    Err(error) => {
+                        preparation_error = Some(error);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if common_prefix && prefix.is_none() && preparation_error.is_none() {
+                let state = states.last_mut()?;
+                state.independent.clear();
+                selected.clone_from(&state.indices);
+                paths = selected
+                    .iter()
+                    .map(|&i| self.graph.units[i].path.clone())
+                    .collect();
+            }
+            let restored = prefix.is_some_and(|(key, start, end)| {
+                self.restore_module_environment(&mut checker, key, start, end)
+            });
             metadata
                 .inputs
                 .insert(root.name.0.clone(), self.inputs[package].key);
@@ -622,7 +697,11 @@ impl PackageRun<'_, '_> {
                     progress,
                 )
             };
-            let checked = if let Some(pages) = &pages {
+            let checked = if let Some(error) = preparation_error {
+                Err(error)
+            } else if restored {
+                Ok(())
+            } else if let Some(pages) = &pages {
                 elaboration::with_graph_store(pages.clone(), check)
             } else {
                 check()
@@ -642,8 +721,9 @@ impl PackageRun<'_, '_> {
                 self.progress.verified(&completed);
                 self.database.stats.checked_modules += did.len();
                 self.database.stats.session = checker.session_statistics();
-                let mut results: BTreeMap<_, _> = wanted
+                let mut results: BTreeMap<_, _> = states
                     .iter()
+                    .flat_map(|state| &state.indices)
                     .map(|&i| {
                         let path = self.graph.units[i].path.clone();
                         (
@@ -666,11 +746,18 @@ impl PackageRun<'_, '_> {
                     })
                     .collect();
                 collect_analysis(checker.analysis(), self.graph, &mut results);
+                for state in states.iter() {
+                    self.report_independent(state);
+                    results.extend(state.independent.clone());
+                }
                 self.failed = Some(Arc::new(SemanticResult {
                     modules: results.into_values().collect(),
                     diagnostics: vec![diagnostic(&error)],
                 }));
                 return None;
+            }
+            if !restored && let Some((key, _, end)) = prefix {
+                self.save_module_environment(&checker, key, end);
             }
             self.database.stats.checked_modules += did.len();
             for &i in selected.difference(&did) {
@@ -723,20 +810,42 @@ impl PackageRun<'_, '_> {
     ) {
         for state in states {
             if state.results.is_none()
-                && state
-                    .indices
-                    .iter()
-                    .all(|&i| metadata.coverage.contains(&self.graph.units[i].path))
+                && state.indices.iter().all(|&i| {
+                    state.independent.contains_key(&i)
+                        || metadata.coverage.contains(&self.graph.units[i].path)
+                })
             {
                 self.save_results(checker, state);
             }
         }
     }
 
+    fn report_independent(&mut self, state: &PackageState<'_>) {
+        for &index in state.independent.keys() {
+            self.progress.reused(index, Duration::ZERO);
+        }
+        self.progress.skip_cached();
+        self.database.stats.reused_modules += state.independent.len();
+    }
+
     fn save_results(&mut self, checker: &PackageChecker, state: &mut PackageState<'_>) {
-        let own = state.indices.clone();
-        let mut fresh: BTreeMap<_, _> = own
+        self.report_independent(state);
+        let unproven = if state.scoped {
+            self.unproven_results(state, &self.observed_dependencies(state, checker))
+        } else {
+            BTreeSet::new()
+        };
+        let key_for = |i: usize| {
+            if unproven.contains(&i) {
+                crate::cache::fingerprint(&[self.keys[i], state.input].concat())
+            } else {
+                self.keys[i]
+            }
+        };
+        let mut fresh: BTreeMap<_, _> = state
+            .indices
             .iter()
+            .filter(|i| !state.independent.contains_key(i))
             .map(|&i| {
                 (
                     i,
@@ -754,6 +863,7 @@ impl PackageRun<'_, '_> {
             })
             .collect();
         collect_analysis(checker.analysis(), self.graph, &mut fresh);
+        fresh.extend(std::mem::take(&mut state.independent));
         let results: Vec<_> = fresh.into_values().collect();
         let mut manifest = StoreManifest {
             key: state.key,
@@ -770,11 +880,11 @@ impl PackageRun<'_, '_> {
             let i = self.graph.indices[&result.path];
             self.database
                 .checked
-                .insert(self.keys[i], Arc::new(result.clone()));
+                .insert(key_for(i), Arc::new(result.clone()));
             if let Some(disk) = &self.database.disk
                 && !batch
             {
-                if disk.write(&self.keys[i], result).is_err() {
+                if disk.write(&key_for(i), result).is_err() {
                     self.database.stats.cache_write_failures += 1;
                 }
                 if let Ok(bytes) = artifact_store::serialize(result)
@@ -790,7 +900,7 @@ impl PackageRun<'_, '_> {
                     &mut manifest,
                     results
                         .iter()
-                        .map(|result| (self.keys[self.graph.indices[&result.path]], result)),
+                        .map(|result| (key_for(self.graph.indices[&result.path]), result)),
                 )
             } else {
                 disk.store().publish(&manifest)

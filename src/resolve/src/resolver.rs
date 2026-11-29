@@ -506,6 +506,16 @@ impl Session {
         }
     }
 
+    pub fn visit_source_dependencies(&self, mut visit: impl FnMut(&[String], &[String])) {
+        let r = &self.resolver;
+        for import in r.imports.values() {
+            visit(&r.path(import.owner), &r.path(import.target));
+        }
+        for reference in r.references.borrow().iter() {
+            visit(&reference.module, &reference.target_module);
+        }
+    }
+
     /// Rebuild the resolved project when resuming a partially checked package.
     pub fn project(&self) -> Project {
         let resolver = &self.resolver;
