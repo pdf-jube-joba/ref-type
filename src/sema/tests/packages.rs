@@ -706,3 +706,82 @@ fn composed_sibling_results_feed_a_new_consumer_and_respect_load_order() {
     assert_eq!(db.check(&reordered), clean(&reordered));
     assert!(db.stats().checked_modules >= 4);
 }
+
+#[test]
+fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
+    use sema::artifact_store::{ObjectKind, StoreManifest};
+    use std::collections::BTreeSet;
+    let cache = Cache::new();
+    let snapshot = sibling_project();
+    let dep = "/virtual/base/src/root.ref";
+    let declarations = (0..40)
+        .map(|i| format!(r"\definition witness{i}: \Prop := P;"))
+        .collect::<String>();
+    let snapshot = snapshot.with_file(
+        dep,
+        snapshot.source(dep).unwrap().text.replace(
+            r"\module Identity",
+            &format!(r"{declarations} \module Identity"),
+        ),
+    );
+    let options = CheckOptions {
+        module_only: true,
+        ..Default::default()
+    };
+    let check = |db: &mut Database, source: &SourceSnapshot, name: &str| {
+        db.module_with_options(source, &["app".into(), name.into()], &options)
+    };
+    let full_prefixes = || {
+        cache_files(&cache, "artifacts")
+            .into_iter()
+            .filter_map(|path| {
+                let data = fs::read(path).unwrap();
+                let manifest: StoreManifest =
+                    sema::artifact_store::deserialize(&data[40..]).unwrap();
+                (manifest.results.is_empty()
+                    && manifest
+                        .environment
+                        .as_ref()
+                        .is_some_and(|object| object.kind == ObjectKind::Checkpoint)
+                    && manifest
+                        .coverage
+                        .iter()
+                        .any(|path| path.join(".") == "app.Left"))
+                .then_some(manifest.key)
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(check(&mut Database::with_cache(&cache.0), &snapshot, "Left").is_success());
+    let cold = full_prefixes();
+    assert!(!cold.is_empty());
+    let file = "/virtual/app/src/Left.ref";
+    let source = &snapshot.source(file).unwrap().text;
+    let edited = snapshot.with_file(
+        file,
+        source.replace(
+            "id[x: S.Two]: S.Two := x",
+            "id[argument: S.Two]: S.Two := argument",
+        ),
+    );
+    let expected = check(&mut Database::new(), &edited, "Left");
+    assert!(expected.is_success());
+    assert_eq!(
+        check(&mut Database::with_cache(&cache.0), &edited, "Left"),
+        expected
+    );
+    assert!(full_prefixes().is_subset(&cold));
+    let mut warm = Database::with_cache(&cache.0);
+    assert_eq!(check(&mut warm, &edited, "Left"), expected);
+    assert_eq!(warm.stats().checked_modules, 0);
+    assert_eq!(
+        check(&mut warm, &edited, "Right"),
+        check(&mut Database::new(), &edited, "Right")
+    );
+    let broken = snapshot.with_file(file, source.replace("x := S.Two::a", "x := S.Two::b"));
+    let rejected = check(&mut Database::with_cache(&cache.0), &broken, "Left");
+    assert!(!rejected.is_success());
+    assert_eq!(
+        rejected.diagnostics,
+        check(&mut Database::new(), &broken, "Left").diagnostics
+    );
+}

@@ -489,6 +489,26 @@ impl PackageRun<'_, '_> {
         let (mut checker, mut metadata) = self
             .resume_prefix(request, &forced, &wanted)
             .unwrap_or_else(|| self.restore_prefix(&wanted, &forced));
+        let terminal_selection = &states[index];
+        let focused_dependency_hit = self.options.module_only
+            && !self.options.collect_statistics
+            && !terminal_selection.force
+            && index + 1 == states.len()
+            && self
+                .local_packages
+                .contains(&terminal_selection.module.name.0)
+            && !terminal_selection.scoped
+            && !metadata.coverage.is_empty()
+            && metadata.coverage.len() == wanted.difference(&terminal_selection.indices).count()
+            && !metadata
+                .inputs
+                .contains_key(&terminal_selection.module.name.0)
+            && metadata.coverage.iter().all(|path| {
+                self.graph
+                    .indices
+                    .get(path)
+                    .is_some_and(|i| wanted.contains(i))
+            });
         metadata.generation = std::env::var("REF_TYPE_CACHE_SESSION").ok();
         let roots = self.graph.roots.to_vec();
         let mut saved_position = checker.checkpoint_position();
@@ -789,7 +809,12 @@ impl PackageRun<'_, '_> {
         }
         self.save_covered_results(&checker, &metadata, states);
         self.progress.phase(ProgressPhase::Saving);
-        self.save_prefix(&mut checker, &mut metadata, request);
+        if !focused_dependency_hit
+            || states.iter().any(|state| state.results.is_none())
+            || self.database.stats.cache_write_failures != 0
+        {
+            self.save_prefix(&mut checker, &mut metadata, request);
+        }
         if let Some(disk) = &self.database.disk {
             let _ = disk.store().discard_checkpoint(&request);
         }
