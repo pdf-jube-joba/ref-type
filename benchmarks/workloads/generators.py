@@ -76,6 +76,26 @@ def step_motive(size):
     return "\n".join(declarations)
 
 
+def postponed_endpoints(size):
+    helpers = r"""\macro trans($A) :=
+  (\fun (law: \forall (a, b, c: $A) -> a = b -> b = c -> a = c) => law)
+  (\fun (a, b, c: $A)(ab: a = b)(bc: b = c) =>
+    \idelim b = c \with x: $A => a = x \by { base: ab, equality: bc });
+\definition at[A: \Set][f: A -> A][u: A]: A := f u;
+\definition pin[A: \Set][f, h: A -> A][u, c: A][same: f = h][q: at A h u = c]:
+  at A h u = c := q;"""
+    proofs = [
+        rf"""\definition compose{i}[A: \Set][f, g: A -> A][u, a, c: A]
+    [p: a = f (g u)][q: f (g u) = c]: a = c := \block {{
+  \let left: a = at A _1 u := p \then
+  \return trans!{{A}} _ _ _ left
+    (pin A (\fun (x: A) => f (g x)) _1 u c (\refl(\fun (x: A) => f (g x))) q)
+}};"""
+        for i in range(size)
+    ]
+    return "\n".join([helpers, *proofs])
+
+
 def focused_files(root, size):
     modules = [rf"\module Side{i};" for i in range(size)]
     modules.append(r"\module Focus;")

@@ -15,6 +15,7 @@ TERMS = {
     "witnesses": generators.witnesses,
     "recursive-notation": generators.recursive_notation,
     "step-motive": generators.step_motive,
+    "postponed-endpoints": generators.postponed_endpoints,
 }
 FAMILIES = [*TERMS, "focused-files"]
 STRESS = {
@@ -25,6 +26,7 @@ STRESS = {
     "witnesses": (48, 96),
     "recursive-notation": (48, 96),
     "step-motive": (128, 256),
+    "postponed-endpoints": (512, 4096),
     "focused-files": (128, 256),
 }
 
