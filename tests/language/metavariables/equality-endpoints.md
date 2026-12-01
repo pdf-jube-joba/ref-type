@@ -39,9 +39,23 @@ expect = "reject"
 \definition composed: a = c := trans!{A} _ (at (\fun (x: A) => f (g x)) u) _ p other;
 ```
 
-For a current inference-limit probe, use the accepted step's source and replace
-`\fun (x: A) => f (g x)` with `_`, keeping the declared type `a = c` and both
-proofs. The annotations and the proofs are sufficient after exhibiting the
-function explicitly. Inferring a function from its value at one point can
-admit multiple solutions, so this probe establishes no acceptance or rejection
-requirement.
+The function hole in the middle endpoint admits a composition. The same
+inference with an incompatible second proof must still fail.
+
+```toml step
+id = "inferred-composition"
+expect = "accept"
+```
+
+```ref file=src/Case/Check.ref
+\definition composed: a = c := trans!{A} _ (at _ u) _ p q;
+```
+
+```toml step
+id = "incompatible-inferred-composition"
+expect = "reject"
+```
+
+```ref file=src/Case/Check.ref
+\definition composed: a = c := trans!{A} _ (at _ u) _ p other;
+```

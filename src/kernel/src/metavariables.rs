@@ -1008,10 +1008,140 @@ impl MetaContext {
         }
         result
     }
+    fn endpoint_solution(
+        &self,
+        env: &Environment,
+        id: MetaId,
+        flexible: Expression,
+        rigid: Expression,
+    ) -> Result<Option<(Vec<Expression>, Expression)>, Error> {
+        let arena = &env.arena;
+        let Node::App {
+            mode: Mode::Pure,
+            function,
+            argument,
+        } = arena.get(env.erased_head(flexible)?)
+        else {
+            return Ok(None);
+        };
+        let Node::Meta {
+            id: head,
+            arguments,
+        } = arena.get(function)
+        else {
+            return Ok(None);
+        };
+        let is_variable = |e| matches!(*arena.read(e), Node::Parameter(_) | Node::Bound(_));
+        if head != id || !is_variable(argument) || arena.contains_meta(rigid) {
+            return Ok(None);
+        }
+        let Some(expected) = self.entry(id)?.expected else {
+            return Ok(None);
+        };
+        let expected = instantiate(arena, self.zonk(arena, expected)?, &arguments)?;
+        let Node::Product { var, domain, .. } = arena.get(env.erased_head(expected)?) else {
+            return Ok(None);
+        };
+        let mut functions = Vec::new();
+        let mut body = rigid;
+        while let Node::App {
+            mode: Mode::Pure,
+            function,
+            argument,
+        } = *arena.read(body)
+        {
+            if !is_variable(function) {
+                return Ok(None);
+            }
+            functions.push(function);
+            body = argument;
+        }
+        if body != argument || functions.is_empty() {
+            return Ok(None);
+        }
+        body = arena.bound(0);
+        for function in functions.into_iter().rev() {
+            body = arena.alloc(Node::App {
+                mode: Mode::Pure,
+                function: shift(arena, function, 1, 0)?,
+                argument: body,
+            });
+        }
+        Ok(Some((
+            arguments,
+            arena.alloc(Node::Lambda {
+                mode: Mode::Pure,
+                var,
+                domain,
+                body,
+            }),
+        )))
+    }
+
+    fn infer_endpoint(&mut self, env: &Environment, id: MetaId) -> Result<bool, Error> {
+        let arena = &env.arena;
+        for constraint in &self.constraints {
+            let Constraint::Equal { left, right, .. } = constraint else {
+                continue;
+            };
+            let left = self.zonk(arena, *left)?;
+            let right = self.zonk(arena, *right)?;
+            let (Node::Equal { left: a, right: b }, Node::Equal { left: x, right: y }) =
+                (arena.get(left), arena.get(right))
+            else {
+                continue;
+            };
+            for (lhs, rhs) in [(a, x), (b, y)] {
+                let (flexible, rigid) = if arena.contains_meta(lhs) {
+                    (lhs, rhs)
+                } else {
+                    (rhs, lhs)
+                };
+                if !arena.contains_meta(flexible) || arena.contains_meta(rigid) {
+                    continue;
+                }
+                if let Some((arguments, candidate)) =
+                    self.endpoint_solution(env, id, flexible, rigid)?
+                {
+                    return Ok(self.assign(env, id, &arguments, candidate)? == Outcome::Solved);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// A declaration succeeds only after every generated meta and obligation is solved.
     pub fn finish(&mut self, env: &Environment) -> Result<(), Error> {
         let _cost = timing::costs::Scope::enter("kernel.meta-finish");
         self.solve_pending(env)?;
+        self.validate_solutions(env).or_else(|error| {
+            let Error::Unresolved { metas, .. } = &error else {
+                return Err(error);
+            };
+            let [id] = metas.as_slice() else {
+                return Err(error);
+            };
+            if self.constraints.is_empty() {
+                return Err(error);
+            }
+            let snapshot = self.snapshot();
+            let attempt = (|| {
+                if self.infer_endpoint(env, *id)? && self.solve_pending(env)? == Outcome::Solved {
+                    self.validate_solutions(env)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })();
+            if matches!(attempt, Ok::<_, Error>(true)) {
+                Ok(())
+            } else {
+                self.rollback(snapshot)?;
+                Err(error)
+            }
+        })
+    }
+
+    fn validate_solutions(&mut self, env: &Environment) -> Result<(), Error> {
         let metas = self
             .entries
             .iter()
