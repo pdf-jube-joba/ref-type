@@ -1764,6 +1764,47 @@ fn inductive_registration_checks_the_arity_terminal_sort() {
 }
 
 #[test]
+fn endpoint_composition_respects_the_hole_telescope() {
+    let env = Environment::new();
+    let a = &env.arena;
+    let mut ctx = context(&env);
+    let endomorphism = |index| product(a, a.bound(index), a.bound(index + 1));
+    ctx.push(binding(endomorphism(0)));
+    ctx.push(binding(endomorphism(1)));
+    ctx.push(binding(a.bound(2)));
+    let arg = a.bound(0);
+    let app = |f, x| apply(a, Mode::Pure, f, x);
+    let equality = |rhs| {
+        a.alloc(Node::Equal {
+            left: arg,
+            right: rhs,
+        })
+    };
+    let rigid = equality(app(a.bound(2), app(a.bound(1), arg)));
+    for scope in [2, ctx.len()] {
+        let mut metas = MetaContext::new();
+        let hole = metas.fresh(a, ctx[..scope].to_vec(), Some(endomorphism(scope - 1)));
+        let occurrence = crate::calculus::shift(a, hole, ctx.len() - scope, 0).unwrap();
+        let flexible = equality(app(occurrence, arg));
+        assert_eq!(
+            metas.unify(&env, &ctx, flexible, rigid).unwrap(),
+            Outcome::Blocked
+        );
+        assert_eq!(metas.solve_pending(&env).unwrap(), Outcome::Blocked);
+        if scope == ctx.len() {
+            metas.finish(&env).unwrap();
+            let solved = metas.zonk(a, flexible).unwrap();
+            assert!(crate::reduction::erased_convertible(&env, solved, rigid).unwrap());
+        } else {
+            let pending = metas.constraints().to_vec();
+            assert!(matches!(metas.finish(&env), Err(Error::Unresolved { .. })));
+            assert_eq!(metas.zonk(a, hole).unwrap(), hole);
+            assert_eq!(metas.constraints(), pending);
+        }
+    }
+}
+
+#[test]
 fn failed_solve_restores_ordered_constraints_and_frozen_bindings() {
     let env = Environment::new();
     let mut metas = MetaContext::new();
