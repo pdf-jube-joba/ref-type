@@ -76,6 +76,51 @@ def step_motive(size):
     return "\n".join(declarations)
 
 
+ENDPOINT_HELPERS = r"""\macro trans($A) :=
+  (\fun (law: \forall (a, b, c: $A) -> a = b -> b = c -> a = c) => law)
+  (\fun (a, b, c: $A)(ab: a = b)(bc: b = c) =>
+    \idelim b = c \with x: $A => a = x \by { base: ab, equality: bc });
+\definition at[A: \Set][f: A -> A][u: A]: A := f u;
+\definition pin[A: \Set][f, h: A -> A][u, c: A][same: f = h][q: at A h u = c]:
+  at A h u = c := q;"""
+
+
+def postponed_endpoints(size):
+    proofs = [
+        rf"""\definition compose{i}[A: \Set][f, g: A -> A][u, a, c: A]
+    [p: a = f (g u)][q: f (g u) = c]: a = c := \block {{
+  \let left: a = at A _1 u := p \then
+  \return trans!{{A}} _ _ _ left
+    (pin A (\fun (x: A) => f (g x)) _1 u c (\refl(\fun (x: A) => f (g x))) q)
+}};"""
+        for i in range(size)
+    ]
+    return "\n".join([ENDPOINT_HELPERS, *proofs])
+
+
+def endpoint_queue(size, *, shared=False, pin="inferred"):
+    composition = r"(\fun (x: A) => f (g x))"
+    bindings = []
+    proofs = []
+    for i in range(size):
+        hole = f"_{1 if shared else i + 1}" if pin != "explicit" else composition
+        bindings.append(rf"  \let left{i}: a = at A {hole} u := p \then")
+        witness = r"(\fun (x: A) => x)" if pin == "wrong" and i == 0 else composition
+        proofs.append(
+            rf"(trans!{{A}} a (at A {hole} u) a left{i} "
+            rf"(pin A {composition} {hole} u a (\refl{witness}) q))"
+        )
+    while len(proofs) > 1:
+        pairs = [rf"(join A a {left} {right})"
+                 for left, right in zip(proofs[::2], proofs[1::2])]
+        proofs = pairs + proofs[len(pairs) * 2:]
+    join = r"""\definition join[A: \Set][a: A][left, right: a = a]: a = a :=
+  \idelim a = a \with x: A => a = x \by { base: left, equality: right };"""
+    theorem = r"""\definition compose[A: \Set][f, g: A -> A][u, a: A]
+    [p: a = f (g u)][q: f (g u) = a]: a = a := \block {"""
+    return "\n".join([ENDPOINT_HELPERS, join, theorem, *bindings, rf"  \return {proofs[0]}", "};"])
+
+
 def focused_files(root, size):
     modules = [rf"\module Side{i};" for i in range(size)]
     modules.append(r"\module Focus;")
