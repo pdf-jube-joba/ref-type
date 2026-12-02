@@ -1,5 +1,112 @@
 # Postponed equality endpoints
 
+## Single-declaration benchmark
+
+Use `endpoint-queue` to measure a growing pending queue inside one proof.
+Width is the number of typed `\let` bindings in `compose`. Each binding checks
+a proof at an endpoint of the form `at A _i u` before a later `pin` supplies
+the equality of functions that resolves the hole. All bindings come before
+any pin. The return expression checks a transitivity proof for each binding
+and joins the resulting proofs in a balanced tree. Increasing width changes
+the body of `compose` and leaves the number of declarations fixed.
+
+`endpoint-queue-shared` generates the same proof shape with the same function
+hole throughout. The pending equality is deduplicated in this control.
+`postponed-endpoints` is the throughput control. Its size is the number of
+independent declarations carrying one postponed equality each.
+
+## Reproduce the queue measurements
+
+Use release builds of the checker. Run each binary in alternating order for
+three pairs. Use a distinct output filename per binary and run.
+
+```sh
+python3 benchmarks/bench.py workloads \
+  --families endpoint-queue endpoint-queue-shared --sizes 1 8 32 128 256 512 \
+  --runs 1 --binary "$CHECKER" --seconds 45 --output /tmp/endpoint-queue-wall.json
+python3 benchmarks/bench.py workloads \
+  --families endpoint-queue endpoint-queue-shared --sizes 32 128 512 \
+  --runs 1 --binary "$CHECKER" --seconds 45 --profile-costs kernel.meta,source.load \
+  --output /tmp/endpoint-queue-cost.json
+```
+
+The harness checks both `sample` and `sample.Work` with `--no-cache`.
+Each queue input took six source steps on the preparation build. The
+explicit function control at widths 1 and 32 passed with an empty queue.
+A wrong pin at width 8 failed for both independent and shared holes with
+incompatible rigid expressions. To generate the wrong pin for a direct CLI
+check, run this from the repository root.
+
+```sh
+entry=$(PYTHONPATH=benchmarks python3 - <<'PYCODE'
+from pathlib import Path
+from tempfile import mkdtemp
+
+from common.sources import package
+from workloads.generators import endpoint_queue
+
+body = endpoint_queue(8, pin="wrong")
+print(package(Path(mkdtemp()), "sample", [], "\\module Work {\n" + body + "\n}\n"))
+PYCODE
+)
+"$CHECKER" "$entry" --no-cache --diagnostics compact --no-progress
+```
+
+The diagnostic build logged the queue length and the number of equalities
+after each enqueue in `MetaContext::constrain`, and the batch size just after
+taking the queue in `MetaContext::solve_pending`. It counted equality retry
+attempts after the dependency guard and outcomes after the solver call. On
+the unoptimized diagnostic build only, the runs inherited a 128 MiB process
+stack limit so the probe could finish the larger proofs. Timings and RSS
+come from the unmodified release executables with the default stack limit.
+
+## Live queue measurements
+
+Peak pending is the size of the largest batch received by `solve_pending`.
+The peak number of equalities was seen while adding constraints, before
+processing the batch.
+
+| Width | Independent peak pending | Independent equalities at peak / retried | Shared peak pending | Shared equalities at peak / retried |
+|---:|---:|---:|---:|---:|
+| 1 | 7 | 1 / 1 | 7 | 1 / 1 |
+| 8 | 63 | 8 / 8 | 21 | 1 / 1 |
+| 32 | 255 | 32 / 32 | 69 | 1 / 1 |
+| 128 | 1,023 | 128 / 128 | 261 | 1 / 1 |
+| 256 | 2,047 | 256 / 256 | 517 | 1 / 1 |
+| 512 | 4,095 | 512 / 512 | 1,029 | 1 / 1 |
+
+The pins solved all postponed equalities on the first retry. There were no
+equality attempts that returned blocked again. The shared case still
+creates other obligations as the proof grows. The comparison exercises
+queue width and the first retry in a growing local context.
+
+## Queue baseline
+
+The unmodified release executable built from
+`981b5ed7f37d62c04b847c7609f1256b43911b8f` ran on Debian 13 with an AMD EPYC
+9V74 and a four-CPU quota. The executable SHA-256 was
+`5aa6a0070dfb209b619511c531e495a1234628da270e8e0cd3e583defe742399`.
+Times are medians and peak RSS is the maximum of three unprofiled runs.
+
+| Width | Independent wall s / CPU s / RSS KiB | Shared wall s / CPU s / RSS KiB |
+|---:|---:|---:|
+| 1 | 0.023 / 0.008 / 12,404 | 0.023 / 0.009 / 12,724 |
+| 8 | 0.022 / 0.014 / 13,424 | 0.022 / 0.011 / 13,336 |
+| 32 | 0.042 / 0.033 / 16,792 | 0.043 / 0.026 / 16,424 |
+| 128 | 0.204 / 0.194 / 30,316 | 0.123 / 0.117 / 30,972 |
+| 256 | 0.671 / 0.651 / 52,244 | 0.325 / 0.309 / 56,704 |
+| 512 | 2.082 / 2.067 / 115,444 | 0.982 / 0.971 / 127,940 |
+
+At width 512, the independent workload source SHA-256 was
+`4b9929e57a141113716d05adf359558dbe1b29d3717bc1d0e2692804475a720d`,
+and the shared workload source SHA-256 was
+`0547f88f9d1b78282940cc85134f14ce728e47e09f4b9a1ec7c347469ca8604a`.
+The separate profiled runs at this width recorded median inclusive times of
+99.953 ms for unification and 28.038 ms for solving pending constraints in
+the independent case. The shared case took 4.824 and 9.508 ms respectively.
+The whole check also includes macro expansion, elaboration and checking
+under a growing local context.
+
 ## Library comparison
 
 [ref-type-libs #293](https://github.com/pdf-jube-joba/ref-type-libs/pull/293)
@@ -58,7 +165,7 @@ shape and makes no claim about the historical A14 failure. The permanent tests
 cover the annotated composition and an incompatible proof with a different
 middle endpoint. The diagnostic probe is outside the compatibility contract.
 
-The `postponed-endpoints` workload first checks the left proof against a
+The `postponed-endpoints` throughput control first checks the left proof against a
 typed binding whose endpoint contains the unknown function. The right proof
 provides the missing information as an equality of functions given to `pin`.
 Without the typed binding, the function can be assigned before the left proof
@@ -66,7 +173,7 @@ is checked. Each declaration has fresh holes, two equality proofs and a checked
 conclusion. The generated source is deterministic. The workload runner verifies
 that both modules are freshly checked and uses `--no-cache`.
 
-## Reproduce the baseline
+## Reproduce the throughput control
 
 ```sh
 cargo build --locked --release -p cli
@@ -81,7 +188,7 @@ python3 benchmarks/bench.py workloads --families postponed-endpoints --sizes 64 
   --profile-costs kernel.meta,source.load --output /tmp/endpoints-cost.json
 ```
 
-## Measured baseline
+## Measured throughput baseline
 
 The benchmark used a Rust 1.100.0 release build of checker main
 `7d3aa52a53c50c9355cc564b47e4ba293ac768c5` on Debian 13 with an AMD EPYC
