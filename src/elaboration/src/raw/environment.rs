@@ -257,19 +257,19 @@ pub struct MaterializationStats {
 struct SourceModule {
     package: String,
     file: Option<syntax::syntax::SourceId>,
-    root: resolve::hir::ModuleId,
-    ordinal: i64,
+    path: Vec<String>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ParameterOrder<'a> {
-    source: Option<(&'a str, Option<&'a std::path::Path>, i64)>,
+    source: Option<(&'a str, Option<&'a std::path::Path>, &'a [String])>,
     module: u32,
     position: u32,
 }
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ModuleEnv {
+    pub(crate) creation: Option<(resolve::hir::ModuleId, String, u32, u32)>,
     name: String,
     source: Option<Arc<SourceModule>>,
     parent: Option<ModuleId>,
@@ -297,6 +297,7 @@ impl ModuleEnv {
         Self {
             name,
             source: None,
+            creation: None,
             parent,
             children: Vec::new(),
             parameters,
@@ -397,6 +398,8 @@ type NamespaceInstance = (ModuleId, Vec<ModuleId>);
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Debug)]
 pub struct CrateEnv {
+    #[serde(skip)]
+    pub(crate) creation_site: Option<(resolve::hir::ModuleId, String, u32, u32)>,
     pub(crate) kernel: RefCell<kernel::environment::Environment>,
     pub(crate) kernel_definitions: RefCell<HashMap<DefId, kernel::ids::DefinitionId>>,
     hir_symbols: HashMap<resolve::hir::BindingId, SymbolId>,
@@ -595,6 +598,7 @@ impl CrateEnv {
         ));
         Self {
             kernel,
+            creation_site: None,
             kernel_definitions: Default::default(),
             hir_symbols: HashMap::new(),
             definition_parameters: HashMap::new(),
@@ -747,8 +751,12 @@ impl CrateEnv {
             Some(parent) => SourceModule {
                 package: parent.package.clone(),
                 file: parent.file.clone(),
-                root: parent.root,
-                ordinal: i64::from(module.id.0) - i64::from(parent.root.0),
+                path: parent
+                    .path
+                    .iter()
+                    .cloned()
+                    .chain([super::printing::module_component(self, id)])
+                    .collect(),
             },
             None => SourceModule {
                 package: module.name.0.clone(),
@@ -757,8 +765,7 @@ impl CrateEnv {
                     .as_ref()
                     .or(module.source.as_ref())
                     .map(|s| s.id.clone()),
-                root: module.id,
-                ordinal: 0,
+                path: vec![super::printing::module_component(self, id)],
             },
         };
         self.module_mut(id).source = Some(Arc::new(source));
@@ -771,7 +778,7 @@ impl CrateEnv {
                 (
                     s.package.as_str(),
                     s.file.as_ref().map(|f| f.0.as_path()),
-                    s.ordinal,
+                    s.path.as_slice(),
                 )
             }),
             module: if source.is_some() { 0 } else { id.module.0 },
@@ -803,8 +810,12 @@ impl CrateEnv {
     ) -> ModuleId {
         let index = u32::try_from(self.modules.len()).expect("module table exceeded u32::MAX");
         let id = ModuleId(index);
-        self.modules
-            .push(Box::new(ModuleEnv::new(name, parent, parameters)));
+        let mut module = ModuleEnv::new(name, parent, parameters);
+        if let Some(site) = &mut self.creation_site {
+            module.creation = Some(site.clone());
+            site.3 += 1;
+        }
+        self.modules.push(Box::new(module));
         id
     }
 

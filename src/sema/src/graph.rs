@@ -89,6 +89,11 @@ impl<'a> ModuleGraph<'a> {
                             item,
                             module.declaration_spans.get(item_index),
                             module
+                                .declaration_spans
+                                .get(item_index)
+                                .zip(module.source.as_ref())
+                                .and_then(|(span, source)| source.text.get(span.start..span.end)),
+                            module
                                 .source
                                 .as_ref()
                                 .map(|s| s.id.0.as_os_str().as_encoded_bytes()),

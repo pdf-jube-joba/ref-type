@@ -8,7 +8,7 @@ use crate::{
 use diagnostics::DiagnosticError;
 use elaboration::Checker;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -52,10 +52,8 @@ pub struct Database {
     checked: crate::memory::GenerationCache<Fingerprint, Arc<ModuleResult>>,
     queries: crate::memory::GenerationCache<Fingerprint, Arc<SemanticResult>>,
     environments: EnvironmentCache,
-    package_environments: EnvironmentCache,
-    package_results: crate::memory::GenerationCache<Fingerprint, packages::MemoryPackage>,
-    prefixes: crate::memory::GenerationCache<Fingerprint, packages::native::Metadata>,
-    session: Option<(elaboration::PackageChecker, packages::native::Metadata)>,
+
+    units: crate::memory::GenerationCache<Fingerprint, packages::MemoryUnit>,
     disk: Option<DiskCache>,
     stats: QueryStats,
     verification_statistics: Vec<String>,
@@ -100,21 +98,17 @@ impl Database {
             parse_source_bytes: self.parses.source_bytes(),
             module_results: self.checked.len(),
             query_results: self.queries.len(),
-            package_results: self.package_results.len(),
-            compressed_environment_bytes: self.environments.bytes()
-                + self.package_environments.bytes(),
+            package_results: self.units.len(),
+            compressed_environment_bytes: self.environments.bytes(),
         }
     }
     pub fn clear_memory(&mut self) {
         self.sources.get_mut().clear();
         self.parses.clear();
         self.checked.clear();
+        self.units.clear();
         self.queries.clear();
         self.environments.clear();
-        self.package_environments.clear();
-        self.package_results.clear();
-        self.prefixes.clear();
-        self.session = None;
     }
 
     pub fn parse(
@@ -135,7 +129,7 @@ impl Database {
     ) -> Result<Vec<syntax::Module>, Vec<Diagnostic>> {
         self.parses.next_generation();
         self.stats = QueryStats {
-            environment_bytes: self.environments.bytes() + self.package_environments.bytes(),
+            environment_bytes: self.environments.bytes(),
             ..QueryStats::default()
         };
         let LoadedProject {
@@ -277,14 +271,13 @@ impl Database {
     ) -> Arc<SemanticResult> {
         self.parses.next_generation();
         self.checked.next_generation();
+        self.units.next_generation();
         self.queries.next_generation();
-        self.package_results.next_generation();
-        self.prefixes.next_generation();
         let _cost_session = timing::costs::Session::start();
         let _cost = timing::costs::Scope::enter("query.total");
         let _timing = timing::Session::start(options.progress.is_some());
         self.stats = QueryStats {
-            environment_bytes: self.environments.bytes() + self.package_environments.bytes(),
+            environment_bytes: self.environments.bytes(),
             ..QueryStats::default()
         };
         if let Some(disk) = &self.disk
@@ -301,36 +294,6 @@ impl Database {
         };
         notify(ProgressEvent::Phase(ProgressPhase::Loading));
         let compact = options.diagnostics == elaboration::DiagnosticMode::Compact;
-        // A complete snapshot includes manifests, source identities and contents.
-        // Its verified result can be read without reconstructing the syntax graph.
-        let complete_key = (complete && self.disk.is_some())
-            .then(|| crate::cache::snapshot_key(snapshot, &options.configuration, compact));
-        if let Some(key) = complete_key
-            && !options.force
-            && !options.force_local
-            && !options.collect_statistics
-        {
-            let cached = self
-                .queries
-                .get(&key)
-                .filter(|r| r.is_success())
-                .cloned()
-                .or_else(|| {
-                    let result = self.disk.as_ref()?.read_query(&key)?;
-                    self.stats.disk_hits += result.modules.len();
-                    Some(Arc::new(result))
-                });
-            if let Some(result) = cached {
-                self.stats.reused_modules = result.modules.len();
-                if snapshot.entry().extension().is_none_or(|ext| ext != "ref") {
-                    self.stats.package_hits =
-                        result.modules.iter().filter(|m| m.path.len() == 1).count();
-                }
-                crate::progress::reused_result(snapshot, &result, options);
-                self.queries.insert(key, result.clone());
-                return result;
-            }
-        }
         let LoadedProject {
             modules,
             diagnostics: parse_diagnostics,
@@ -425,6 +388,33 @@ impl Database {
                 diagnostics,
             });
         }
+        if package_input {
+            if !diagnostics.is_empty() {
+                return Arc::new(SemanticResult {
+                    modules: vec![],
+                    diagnostics,
+                });
+            }
+            let targets = graph
+                .units
+                .iter()
+                .enumerate()
+                .filter_map(|(i, u)| select(u).then_some(i))
+                .collect();
+            let result = self.check_units(
+                snapshot,
+                options,
+                &graph,
+                &targets,
+                &requested,
+                &package_info,
+                &local_packages,
+                complete,
+                &mut progress,
+            );
+            progress.finish(result.is_success());
+            return result;
+        }
         let mut settings = format!(
             "{}\n{}\n{}",
             env!("REF_SEMA_REVISION"),
@@ -450,7 +440,7 @@ impl Database {
         }
         query_bytes.push(u8::from(compact));
         query_bytes.extend(serde_json::to_vec(&diagnostics).expect("diagnostics serialize"));
-        let query_key = complete_key.unwrap_or_else(|| fingerprint(&query_bytes));
+        let query_key = fingerprint(&query_bytes);
         if !options.force
             && !options.force_local
             && !options.collect_statistics
@@ -461,8 +451,7 @@ impl Database {
                 let _ = self.checked.get(&keys[*index]);
             }
             self.stats.reused_modules = result.modules.len();
-            self.stats.environment_bytes =
-                self.environments.bytes() + self.package_environments.bytes();
+            self.stats.environment_bytes = self.environments.bytes();
             if result.is_success() {
                 progress.skip_all();
             } else {
@@ -476,24 +465,6 @@ impl Database {
             progress.finish(result.is_success());
             return result.clone();
         }
-        if package_input
-            && diagnostics.is_empty()
-            && let Some(result) = self.check_packages(
-                snapshot,
-                options,
-                &graph,
-                &requested,
-                &package_info,
-                &local_packages,
-                &keys,
-                &mut progress,
-            )
-        {
-            self.save_complete_result(complete_key, &result);
-            self.queries.insert(query_key, result.clone());
-            progress.finish(result.is_success());
-            return result;
-        }
         let mut results = BTreeMap::new();
         let mut misses = BTreeSet::new();
         for &index in &requested {
@@ -505,16 +476,7 @@ impl Database {
             let cached = if forced(index) {
                 None
             } else {
-                self.checked.get(&keys[index]).cloned().or_else(|| {
-                    let result = self.disk.as_ref()?.read(&keys[index])?;
-                    if result.path != graph.units[index].path {
-                        return None;
-                    }
-                    self.stats.disk_hits += 1;
-                    let result = Arc::new(result);
-                    self.checked.insert(keys[index], result.clone());
-                    Some(result)
-                })
+                self.checked.get(&keys[index]).cloned()
             };
             if let Some(result) = cached {
                 progress.reused(index, started.elapsed());
@@ -524,10 +486,6 @@ impl Database {
                 misses.insert(index);
             }
         }
-        let pages = self
-            .disk
-            .as_ref()
-            .map(|disk| crate::graph_store::GraphPages::new(disk.shared_store()));
         let mut pending = graph.closure(misses.iter().copied());
         let mut recovering = false;
         let mut recovery_environments = EnvironmentCache::default();
@@ -595,29 +553,15 @@ impl Database {
                             .rev()
                             .filter(|(position, _)| *position <= end)
                         {
-                            let bytes = recovery_environments
-                                .get(&key)
-                                .or_else(|| {
-                                    if options.force
-                                        || options.collect_statistics
-                                        || position > first_forced
-                                    {
-                                        return None;
-                                    }
-                                    self.environments.get(&key)
-                                })
-                                .or_else(|| {
-                                    if options.force
-                                        || options.collect_statistics
-                                        || position > first_forced
-                                    {
-                                        return None;
-                                    }
-                                    let bytes: Arc<[u8]> =
-                                        self.disk.as_ref()?.read_environment(&key)?.into();
-                                    self.environments.insert(key, bytes.clone());
-                                    Some(bytes)
-                                });
+                            let bytes = recovery_environments.get(&key).or_else(|| {
+                                if options.force
+                                    || options.collect_statistics
+                                    || position > first_forced
+                                {
+                                    return None;
+                                }
+                                self.environments.get(&key)
+                            });
                             if profile_modules {
                                 eprintln!(
                                     "modules phase=restore position={position} cache_hit={} environment={key:?}",
@@ -630,14 +574,7 @@ impl Database {
                                 eprintln!("restoring environment at {position}");
                             }
                             if let Some(restored) =
-                                bytes.as_deref().and_then(|bytes| match &pages {
-                                    Some(pages) => {
-                                        elaboration::with_graph_store(pages.clone(), || {
-                                            Checker::restore_environment(bytes)
-                                        })
-                                    }
-                                    None => Checker::restore_environment(bytes),
-                                })
+                                bytes.as_deref().and_then(Checker::restore_environment)
                             {
                                 workspace = restored;
                                 start = position;
@@ -704,10 +641,7 @@ impl Database {
                             },
                         )
                     };
-                    let checked = match &pages {
-                        Some(pages) => elaboration::with_graph_store(pages.clone(), check),
-                        None => check(),
-                    };
+                    let checked = check();
                     progress.finish_batch();
                     checked
                 }
@@ -728,18 +662,6 @@ impl Database {
                 if checked.is_ok()
                     && !((options.force || options.collect_statistics) && self.disk.is_none())
                 {
-                    if let Some(disk) = &self.disk {
-                        match disk.write_environment(
-                            &key,
-                            &bytes,
-                            pages
-                                .as_ref()
-                                .map_or_else(Vec::new, |pages| pages.references()),
-                        ) {
-                            Ok(()) => self.stats.environment_writes += 1,
-                            Err(_) => self.stats.cache_write_failures += 1,
-                        }
-                    }
                     self.environments.insert(key, bytes);
                 }
             }
@@ -795,12 +717,6 @@ impl Database {
                 // Only batches accepted by the kernel produce persistent records.
                 if checked.is_ok() {
                     self.checked.insert(keys[index], result.clone());
-                    if let Some(disk) = &self.disk {
-                        match disk.write(&keys[index], &result) {
-                            Ok(()) => self.stats.disk_writes += 1,
-                            Err(_) => self.stats.cache_write_failures += 1,
-                        }
-                    }
                 }
                 if requested.contains(&index) {
                     results.insert(index, result);
@@ -820,25 +736,12 @@ impl Database {
                 .collect(),
             diagnostics,
         });
-        self.stats.environment_bytes =
-            self.environments.bytes() + self.package_environments.bytes();
+        self.stats.environment_bytes = self.environments.bytes();
         progress.skip_cached();
         progress.phase(ProgressPhase::Saving);
-        self.save_complete_result(complete_key, &result);
         self.queries.insert(query_key, result.clone());
         progress.finish(result.is_success());
         result
-    }
-
-    fn save_complete_result(&mut self, key: Option<Fingerprint>, result: &SemanticResult) {
-        if result.is_success()
-            && let Some((key, disk)) = key.zip(self.disk.as_ref())
-        {
-            match disk.write_query(&key, result) {
-                Ok(()) => self.stats.disk_writes += 1,
-                Err(_) => self.stats.cache_write_failures += 1,
-            }
-        }
     }
 }
 

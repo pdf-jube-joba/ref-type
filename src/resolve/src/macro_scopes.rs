@@ -104,6 +104,7 @@ impl Resolver {
                         location,
                     }),
                 });
+                self.current_site(2, name.as_str());
                 self.next_macro += 1;
             }
         }

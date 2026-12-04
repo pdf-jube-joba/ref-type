@@ -785,3 +785,90 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
         check(&mut Database::new(), &broken, "Left").diagnostics
     );
 }
+
+#[test]
+fn checked_projection_restores_captures_and_rechecks_changed_macro() {
+    let cache = Cache::new();
+    let mut snapshot = SourceSnapshot::new("/units/app");
+    snapshot.insert("/units/app/ref.toml", "[package]\nname='app'");
+    snapshot.insert(
+        "/units/app/src/root.ref",
+        r"\module Library; \module Proof; \module Bad;",
+    );
+    let library = r"\inductive Two: \Set := | a: Two | b: Two;
+        \module Outer(x: Two) {
+            \definition first: Two := x;
+            \module Inner(y: Two) { \macro chosen() := first; }
+            \definition after: Two := first;
+        }";
+    snapshot.insert("/units/app/src/Library.ref", library);
+    let source = r"\import \root.Library[] \as L;
+        \import L.Outer[x := L.Two::a].Inner[y := L.Two::a] \as A;
+        \import L.Outer[x := L.Two::b].Inner[y := L.Two::a] \as B;
+        \use A.chosen \as left; \use B.chosen \as right;
+        \definition lawA: left!{} = L.Two::a := \refl(L.Two::a);
+        \definition lawB: right!{} = L.Two::b := \refl(L.Two::b);
+        \infer lawB;";
+    snapshot.insert("/units/app/src/Proof.ref", source);
+    snapshot.insert(
+        "/units/app/src/Bad.ref",
+        r"\definition rejected: \Prop := \Set;",
+    );
+    let focused = |db: &mut Database, snapshot: &SourceSnapshot| {
+        db.module(snapshot, &["app".into(), "Proof".into()])
+    };
+    let mut seed = Database::with_cache(&cache.0);
+    let result = focused(&mut seed, &snapshot);
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(seed.stats().package_writes, 0);
+    let edited = snapshot.with_file("/units/app/src/Proof.ref", source.replace("lawB", "edited"));
+    let mut warm = Database::with_cache(&cache.0);
+    let resumed = focused(&mut warm, &edited);
+    assert_eq!(resumed, focused(&mut Database::new(), &edited));
+    assert!(warm.stats().restored_modules >= 3, "{:?}", warm.stats());
+    assert!(warm.stats().checked_steps < seed.stats().checked_steps);
+    for replacement in [
+        library.replace(":= first; }", ":= y; }"),
+        library.replace("first: Two := x", "first: Two := Two::a"),
+    ] {
+        let changed = edited.with_file("/units/app/src/Library.ref", replacement);
+        let rejected = focused(&mut warm, &changed);
+        assert!(!rejected.is_success());
+        assert_eq!(
+            rejected.diagnostics,
+            focused(&mut Database::new(), &changed).diagnostics
+        );
+        assert_eq!(warm.stats().environment_hits, 0);
+    }
+    let mut build = Database::with_cache(&cache.0);
+    assert!(!build.check(&edited).is_success());
+    assert_eq!(build.stats().package_writes, 0);
+}
+
+#[test]
+fn missing_or_corrupt_typed_objects_recheck_the_same_projection() {
+    for remove in [false, true] {
+        let cache = Cache::new();
+        let snapshot = sibling_project();
+        let path = ["app".into(), "Left".into()];
+        let mut seed = Database::with_cache(&cache.0);
+        let expected = seed.module(&snapshot, &path);
+        assert!(expected.is_success());
+        let objects = cache_files(&cache, "typed-units-v1/objects");
+        assert!(!objects.is_empty());
+        for object in objects {
+            if remove {
+                fs::remove_file(object).unwrap();
+            } else {
+                fs::write(object, b"truncated").unwrap();
+            }
+        }
+        let mut rebuilt = Database::with_cache(&cache.0);
+        assert_eq!(rebuilt.module(&snapshot, &path), expected);
+        assert_eq!(rebuilt.stats().checked_steps, seed.stats().checked_steps);
+        assert_eq!(rebuilt.stats().restored_modules, 0);
+        let mut repaired = Database::with_cache(&cache.0);
+        assert_eq!(repaired.module(&snapshot, &path), expected);
+        assert!(repaired.stats().restored_modules > 0);
+    }
+}

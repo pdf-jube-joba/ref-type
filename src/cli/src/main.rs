@@ -80,8 +80,10 @@ struct Args {
     /// Save acceptance and persistent verification reuse results as JSON
     #[arg(long)]
     report_json: Option<PathBuf>,
-    /// Mid-package checkpoint interval in seconds (default: 30); save at module completion
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Save a verified build prefix at module boundaries after this many seconds"
+    )]
     checkpoint_seconds: Option<u64>,
     /// Select compact diagnostics or detailed diagnostics with constraints
     #[arg(long, value_enum)]

@@ -155,6 +155,8 @@ mod scope_checkpoint;
 mod argument_environment;
 use argument_environment::Arguments;
 
+#[path = "identities.rs"]
+mod identities;
 #[path = "selection.rs"]
 mod selection;
 use selection::Selection;
@@ -201,6 +203,7 @@ struct Resolver {
     imports: Arc<HashMap<BindingId, Import>>,
     #[serde(with = "selection")]
     module_selections: FxHashMap<ModuleId, Arc<Selection>>,
+    sites: RefCell<identities::Sites>,
     next_binding: u64,
     next_expression: u64,
     next_macro: u64,
@@ -506,6 +509,23 @@ impl Session {
         }
     }
 
+    pub fn deferred_paths(&self) -> impl Iterator<Item = &[String]> {
+        self.resolver
+            .deferred
+            .keys()
+            .map(|id| self.resolver.paths[id].as_slice())
+    }
+
+    pub fn attach_deferred(
+        &mut self,
+        source: impl Fn(&[String]) -> Option<syntax::syntax::Module>,
+    ) -> Option<()> {
+        for (id, syntax) in &mut self.resolver.deferred {
+            syntax.0 = source(&self.resolver.paths[id])?;
+        }
+        Some(())
+    }
+
     pub fn visit_source_dependencies(&self, mut visit: impl FnMut(&[String], &[String])) {
         let r = &self.resolver;
         for import in r.imports.values() {
@@ -615,11 +635,16 @@ impl Session {
 impl Resolver {
     fn fresh_hygiene(&self) -> u64 {
         let identity = self.next_hygiene.get();
+        self.current_site(4, "hygiene");
         self.next_hygiene.set(identity + 1);
         identity
     }
 
     fn binding(&mut self, name: &mut Identifier) -> BindingId {
+        self.current_site(1, name.as_str());
+        self.assign_binding(name)
+    }
+    fn assign_binding(&mut self, name: &mut Identifier) -> BindingId {
         let id = BindingId(self.next_binding);
         self.next_binding += 1;
         name.1 = Some(id);
@@ -628,7 +653,7 @@ impl Resolver {
     fn reserve(&mut self, parent: ModuleId, module: &mut Module) {
         let _cost = timing::costs::Scope::enter("resolve.reserve");
         module.id = ModuleId(self.scopes.len() as u32);
-        self.binding(&mut module.name);
+        self.assign_binding(&mut module.name);
         let occurrence = self
             .occurrences
             .entry((parent, module.name.0.clone()))
@@ -641,6 +666,7 @@ impl Resolver {
         };
         let mut path = self.paths.get(&parent).cloned().unwrap_or_default();
         path.push(component);
+        self.source_module_site(&path);
         self.paths.insert(module.id, path);
         let _time = timing::Scope::module(|| self.path(module.id));
         self.scopes.push(Scope {
@@ -695,6 +721,7 @@ impl Resolver {
     fn lexical(&mut self, exp: &mut SExp, scopes: &mut Vec<LocalScope>) {
         let _cost = timing::costs::Scope::enter("resolve.lexical");
         let order = self.next_expression;
+        self.current_site(3, "expression");
         self.next_expression += 1;
         bindings::alpha_rename(exp, bindings::Mode::Resolved(order), &mut 0, scopes);
     }
@@ -1283,6 +1310,7 @@ impl Resolver {
                 self.location.as_ref().map_or(0, |l| l.span.start),
                 self.next_macro as usize,
             ));
+        self.current_site(2, name.as_str());
         self.next_macro += 1;
         self.prepare_module_argument_bindings(template, &mut Vec::new());
         self.normalize_structures(template, &[])?;
@@ -1760,6 +1788,7 @@ impl Resolver {
             }
             remapping.insert(source, id);
             scope.remapping = remapping.clone();
+            self.current_site(0, "alias");
             self.scopes.push(scope);
             self.origins
                 .insert(id, self.origins.get(&source).copied().unwrap_or(source));
@@ -1779,6 +1808,7 @@ impl Resolver {
                 return *id;
             }
             let id = ModuleId(resolver.scopes.len() as u32);
+            resolver.current_site(0, "instance");
             resolver.scopes.push(Scope::default());
             map.insert(source, id);
             allocated.insert(source, id);

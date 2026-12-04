@@ -12,8 +12,6 @@ pub type ArtifactOwner = [u8; 32];
 )]
 enum Label {
     Digest([u8; 32]),
-    Resolver { space: u8, ordinal: u64 },
-    BindingSymbol { space: u8, ordinal: u64, index: u32 },
 }
 
 #[derive(
@@ -229,7 +227,7 @@ impl PackageArtifact {
         }
         let (header, _): (ArtifactHeader, _) =
             postcard::take_from_bytes(&self.resolver).map_err(error)?;
-        if header.version != 3 {
+        if header.version != 4 {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         Ok(header)
@@ -238,6 +236,11 @@ impl PackageArtifact {
     pub fn owner(&self) -> artifact::Result<ArtifactOwner> {
         Ok(self.header()?.owner)
     }
+    pub fn matches_unit(&self, identity: ArtifactOwner, validity: ArtifactOwner) -> bool {
+        self.header()
+            .is_ok_and(|header| header.owner == validity && header.input == identity)
+    }
+
     pub fn dependencies(&self) -> artifact::Result<Vec<ArtifactOwner>> {
         Ok(self.header()?.dependencies)
     }
@@ -249,8 +252,7 @@ impl PackageArtifact {
 struct ArtifactHeader {
     version: u32,
     owner: ArtifactOwner,
-    #[serde(rename = "input")]
-    _input: ArtifactOwner,
+    input: ArtifactOwner,
     dependencies: Vec<ArtifactOwner>,
 }
 
@@ -288,19 +290,31 @@ impl PackageChecker {
         }
     }
 
-    pub fn export_artifact(
+    pub fn export_verified_unit(
+        &self,
+        owner: ArtifactOwner,
+        validity: ArtifactOwner,
+        retain_catalog: bool,
+        boundary: &ArtifactBoundary,
+        catalog: &mut ArtifactCatalog,
+    ) -> artifact::Result<PackageArtifact> {
+        self.complete_prefix()
+            .ok_or_else(|| Error("unit contains unchecked declarations".into()))?;
+        self.export_package_state(validity, owner, retain_catalog, boundary, catalog)
+    }
+
+    #[cfg(test)]
+    fn export_artifact(
         &self,
         owner: ArtifactOwner,
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
-        if self.pending {
-            return Err(Error("cannot publish a pending package as verified".into()));
-        }
-        self.export_package_state(owner, owner, boundary, catalog)
+        self.export_verified_unit(owner, owner, true, boundary, catalog)
     }
 
-    pub fn export_resume(
+    #[cfg(test)]
+    fn export_resume(
         &self,
         owner: ArtifactOwner,
         boundary: &ArtifactBoundary,
@@ -309,25 +323,14 @@ impl PackageChecker {
         if !self.pending {
             return Err(Error("resume export requires a pending package".into()));
         }
-        self.export_package_state(owner, owner, boundary, catalog)
+        self.export_package_state(owner, owner, true, boundary, catalog)
     }
 
-    pub fn export_artifact_for_input(
-        &self,
-        owner: ArtifactOwner,
-        input: ArtifactOwner,
-        boundary: &ArtifactBoundary,
-        catalog: &mut ArtifactCatalog,
-    ) -> artifact::Result<PackageArtifact> {
-        if self.pending {
-            return Err(Error("cannot publish pending package".into()));
-        }
-        self.export_package_state(owner, input, boundary, catalog)
-    }
     fn export_package_state(
         &self,
         owner: ArtifactOwner,
         input: ArtifactOwner,
+        retain_catalog: bool,
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
@@ -338,12 +341,45 @@ impl PackageChecker {
             pending: self.pending,
             completed: &self.completed,
         }
-        .export_package_state(owner, input, boundary, catalog)
+        .encode(owner, input, retain_catalog, boundary, catalog)
     }
 
     /// Validate and publish all three environments together. A failed import
     /// leaves both the live checker and its ownership catalog unchanged.
-    pub fn import_artifact(
+    pub fn import_verified_unit(
+        &mut self,
+        package: &PackageArtifact,
+        catalog: &mut ArtifactCatalog,
+        retain_catalog: bool,
+        sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
+        modules: impl Fn(&[String]) -> Option<Module>,
+    ) -> artifact::Result<()> {
+        let staged =
+            if self.resolution.order().is_empty() && self.resolution.project().modules.is_empty() {
+                Self::default()
+            } else {
+                Self::restore(&self.checkpoint().map_err(error)?, &sources)
+                    .ok_or_else(|| Error("cannot stage verified unit".into()))?
+            };
+        let (mut staged, updated) = staged.import_package_state_owned(
+            package,
+            catalog.clone(),
+            sources,
+            false,
+            retain_catalog,
+        )?;
+        staged
+            .attach_deferred(modules)
+            .ok_or_else(|| Error("missing deferred source".into()))?;
+        *self = staged;
+        if retain_catalog {
+            *catalog = updated;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn import_artifact(
         &mut self,
         package: &PackageArtifact,
         catalog: &mut ArtifactCatalog,
@@ -352,7 +388,8 @@ impl PackageChecker {
         self.import_package_state(package, catalog, sources, false)
     }
 
-    pub fn import_resume(
+    #[cfg(test)]
+    fn import_resume(
         &mut self,
         package: &PackageArtifact,
         catalog: &mut ArtifactCatalog,
@@ -363,25 +400,28 @@ impl PackageChecker {
 
     /// Import into a disposable checker without copying its dependency closure.
     /// Failure consumes both values; success returns their updated state.
-    pub fn import_artifact_owned(
+    #[cfg(test)]
+    fn import_artifact_owned(
         self,
         package: &PackageArtifact,
         catalog: ArtifactCatalog,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
     ) -> artifact::Result<(Self, ArtifactCatalog)> {
-        self.import_package_state_owned(package, catalog, sources, false)
+        self.import_package_state_owned(package, catalog, sources, false, true)
     }
 
     /// Resume in a disposable checker, preserving the dependency-only catalog.
-    pub fn import_resume_owned(
+    #[cfg(test)]
+    fn import_resume_owned(
         self,
         package: &PackageArtifact,
         catalog: ArtifactCatalog,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
     ) -> artifact::Result<(Self, ArtifactCatalog)> {
-        self.import_package_state_owned(package, catalog, sources, true)
+        self.import_package_state_owned(package, catalog, sources, true, true)
     }
 
+    #[cfg(test)]
     fn import_package_state(
         &mut self,
         package: &PackageArtifact,
@@ -396,7 +436,7 @@ impl PackageChecker {
             .ok_or_else(|| Error("cannot stage package import".into()))?;
         drop(bytes);
         let (staged, updated) =
-            staged.import_package_state_owned(package, catalog.clone(), sources, resume)?;
+            staged.import_package_state_owned(package, catalog.clone(), sources, resume, true)?;
         *self = staged;
         *catalog = updated;
         Ok(())
@@ -408,6 +448,7 @@ impl PackageChecker {
         mut catalog: ArtifactCatalog,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
         resume: bool,
+        retain_catalog: bool,
     ) -> artifact::Result<(Self, ArtifactCatalog)> {
         let _phase = crate::profiling::Phase::start("artifact.import");
         if self.pending {
@@ -421,11 +462,18 @@ impl PackageChecker {
         let decoding = crate::profiling::Phase::start("artifact.decode");
         let mut resolver: ResolverObject =
             postcard::from_bytes(&package.resolver).map_err(error)?;
-        if resolver.version != 3 {
+        if resolver.version != 4 {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         if resolver.pending != resume {
             return Err(Error("package artifact/checkpoint kind mismatch".into()));
+        }
+        if !resolver
+            .dependencies
+            .iter()
+            .all(|dependency| catalog.contains(dependency))
+        {
+            return Err(Error("verified dependency version missing".into()));
         }
         if catalog.contains(&resolver.owner) {
             return Ok((self, catalog));
@@ -436,11 +484,13 @@ impl PackageChecker {
         // Owned expression labels are a pure function of the topological graph
         // and its external references. Reconstruct them instead of persisting a
         // random 32-byte digest alongside every already stored expression node.
-        identity::restore_expression_references(
-            &workspace.graph,
-            resolver.input,
-            &mut resolver.references,
-        )?;
+        if retain_catalog {
+            identity::restore_expression_references(
+                &workspace.graph,
+                resolver.input,
+                &mut resolver.references,
+            )?;
+        }
         let mut relocation = Relocation::default();
         for (space, value) in [
             ("resolve.module", 0),
@@ -470,8 +520,11 @@ impl PackageChecker {
             .reserve_import(&resolver.resolver, &mut relocation)?;
         own_order.relocate(&mut relocation)?;
         self.workspace
-            .reserve_artifact(&mut workspace, &mut relocation)?;
-        self.workspace.import_artifact(workspace, &mut relocation)?;
+            .reserve_artifact(&mut workspace, &mut relocation)
+            .map_err(|e| Error(format!("reserve environment: {e}")))?;
+        self.workspace
+            .import_artifact(workspace, &mut relocation)
+            .map_err(|e| Error(format!("import environment: {e}")))?;
         self.resolution
             .import_package(resolver.resolver, &mut relocation)?;
         self.resolution
@@ -489,6 +542,15 @@ impl PackageChecker {
             return Err(Error(
                 "package checking order does not match imported resolver".into(),
             ));
+        }
+        if !resume
+            && resolver
+                .checked_steps
+                .iter()
+                .copied()
+                .ne(0..own_order.len())
+        {
+            return Err(Error("unit contains unchecked steps".into()));
         }
         for position in resolver.checked_steps {
             if position >= own_order.len() {
@@ -510,6 +572,9 @@ impl PackageChecker {
         // Overlapping partial artifacts share one resolver. Its retained bodies
         // must follow the union of verified coverage, regardless of import order.
         self.resolution.retire_checked_bodies(&self.completed);
+        if !retain_catalog {
+            return Ok((self, catalog));
+        }
         let dependencies = resolver
             .references
             .iter()
@@ -550,12 +615,26 @@ impl State<'_> {
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
+        self.encode(owner, input, true, boundary, catalog)
+    }
+
+    fn encode(
+        &self,
+        owner: ArtifactOwner,
+        input: ArtifactOwner,
+        retain_catalog: bool,
+        boundary: &ArtifactBoundary,
+        catalog: &mut ArtifactCatalog,
+    ) -> artifact::Result<PackageArtifact> {
         if catalog.contains(&owner) {
             return Err(Error("package already exported".into()));
         }
         let _export_phase = crate::profiling::Phase::start("artifact.export");
         let snapshots = self.workspace.crate_env.snapshot_transaction();
         let mut resolver = self.resolution.export_package(&boundary.resolution)?;
+        if !self.pending && self.completed.len() == self.resolution.order().len() {
+            resolver.omit_deferred_bodies();
+        }
         let mut resolver_inventory = Relocation::collecting();
         resolver.relocate(&mut resolver_inventory)?;
         let mut dependencies: BTreeSet<_> = resolver_inventory
@@ -631,7 +710,6 @@ impl State<'_> {
             catalog,
             &dependencies,
             input,
-            owner,
         )?;
         drop(labels_phase);
         let mut depths = rustc_hash::FxHashMap::default();
@@ -734,7 +812,7 @@ impl State<'_> {
         let serialization_phase = crate::profiling::Phase::start("artifact.serialize");
         let resolver_bytes = artifact::canonical::to_vec_detailed(
             &ResolverObject {
-                version: 3,
+                version: 4,
                 owner,
                 input,
                 dependencies: exact_dependencies,
@@ -758,7 +836,7 @@ impl State<'_> {
             .map_err(|error| Error(format!("workspace artifact serialization: {error}")))?;
         drop(workspace);
         drop(serialization_phase);
-        if !self.pending {
+        if !self.pending && retain_catalog {
             // Validate the delta before publication. Cloning the catalog copies
             // the identities of every dependency at each package boundary.
             let mut additions = rustc_hash::FxHashMap::default();
@@ -1232,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_artifacts_merge_in_both_orders_and_keep_missing_scopes_pending() {
+    fn unverified_steps_cannot_be_published_as_a_complete_unit() {
         let source = r"\module Parts {
             \inductive T: \Set := | zero: T;
             \module Box(A: \Set) { \definition apply[x: A]: A := x; }
@@ -1245,131 +1323,17 @@ mod tests {
             \module Later { \definition later: T := Common.apply T::zero; }
         }";
         let module = syntax::parse::str_parse_modules(source).unwrap().remove(0);
-        let make = |name: &str, owner: u8| {
-            let mut checker = PackageChecker::default();
-            let boundary = checker.artifact_boundary();
-            let paths = BTreeSet::from([
-                vec!["Parts".into(), name.into()],
-                vec!["Parts".into(), "Box".into()],
-            ]);
-            checker
-                .append_selected_with_checkpoints(&module, &paths, None, |_| {})
-                .unwrap();
-            checker
-                .export_artifact_for_input(
-                    [owner; 32],
-                    [8; 32],
-                    &boundary,
-                    &mut ArtifactCatalog::default(),
-                )
-                .unwrap()
-        };
-        let left = make("Left", 5);
-        let right = make("Right", 6);
-        let (mut earlier, mut earlier_catalog) = PackageChecker::default()
-            .import_artifact_owned(&left, ArtifactCatalog::default(), |_| None)
+        let mut checker = PackageChecker::default();
+        let boundary = checker.artifact_boundary();
+        let selected = BTreeSet::from([vec!["Parts".into(), "Left".into()]]);
+        checker
+            .append_selected_with_checkpoints(&module, &selected, None, |_| {})
             .unwrap();
-        let consumer = export(
-            &mut earlier,
-            &mut earlier_catalog,
-            r"\module Uses {
-            \import \root.Parts[] \as P;
-            \import \root.Parts[].Left[] \as Left;
-            \definition value: P.T := Left.left;
-        }",
-            10,
+        assert!(
+            checker
+                .export_verified_unit([1; 32], [2; 32], true, &boundary, &mut Default::default())
+                .is_err()
         );
-        for partials in [[&left, &right], [&right, &left]] {
-            let mut target = PackageChecker::default();
-            let mut target_catalog = ArtifactCatalog::default();
-            for partial in partials {
-                (target, target_catalog) = target
-                    .import_artifact_owned(partial, target_catalog, |_| None)
-                    .unwrap();
-            }
-            (target, target_catalog) = target
-                .import_artifact_owned(&consumer, target_catalog, |_| None)
-                .unwrap();
-            assert!(target_catalog.contains(&[10; 32]));
-            append(
-                &mut target,
-                r"\module Last {
-                \import \root.Parts[] \as P;
-                \import \root.Uses[] \as U;
-                \definition value: P.T := U.value;
-            }",
-            );
-        }
-        let mut interleaved = PackageChecker::default();
-        let mut interleaved_catalog = ArtifactCatalog::default();
-        interleaved
-            .import_artifact(&left, &mut interleaved_catalog, |_| None)
-            .unwrap();
-        export(&mut interleaved, &mut interleaved_catalog, NOISE, 4);
-        interleaved
-            .import_artifact(&right, &mut interleaved_catalog, |_| None)
-            .unwrap();
-        assert_eq!(
-            interleaved.steps,
-            interleaved.resolution.project().order.len()
-        );
-        let mut unions: Vec<PackageArtifact> = Vec::new();
-        for artifacts in [[&left, &right], [&right, &left]] {
-            let mut checker = PackageChecker::default();
-            let boundary = checker.artifact_boundary();
-            let mut catalog = ArtifactCatalog::default();
-            for artifact in artifacts {
-                checker
-                    .import_artifact(artifact, &mut catalog, |_| None)
-                    .unwrap();
-            }
-            let both = BTreeSet::from([
-                vec!["Parts".into(), "Left".into()],
-                vec!["Parts".into(), "Right".into()],
-            ]);
-            let mut checked = 0;
-            checker
-                .append_selected_with_checkpoints(&module, &both, None, |event| {
-                    if matches!(event, PackageProgress::Step(CheckStepProgress::Started(_))) {
-                        checked += 1;
-                    }
-                })
-                .unwrap();
-            assert_eq!(checked, 0, "already verified scopes must be shared");
-            let union = checker
-                .export_artifact_for_input([7; 32], [8; 32], &boundary, &mut catalog)
-                .unwrap();
-            assert!(union.dependencies().unwrap().is_empty());
-            if let Some(previous) = unions.first() {
-                assert!(
-                    previous.resolver == union.resolver,
-                    "resolver bytes depend on partial import order"
-                );
-                assert!(
-                    previous.environment == union.environment,
-                    "environment bytes depend on partial import order"
-                );
-            }
-            unions.push(union.clone());
-            let mut restored = PackageChecker::default();
-            restored
-                .import_artifact(&union, &mut ArtifactCatalog::default(), |_| None)
-                .unwrap();
-            let mut later = 0;
-            restored
-                .append_selected_with_checkpoints(
-                    &module,
-                    &BTreeSet::from([vec!["Parts".into(), "Later".into()]]),
-                    None,
-                    |event| {
-                        if matches!(event, PackageProgress::Step(CheckStepProgress::Started(_))) {
-                            later += 1;
-                        }
-                    },
-                )
-                .unwrap();
-            assert!(later > 0, "uncovered scopes must remain pending");
-        }
     }
 }
 

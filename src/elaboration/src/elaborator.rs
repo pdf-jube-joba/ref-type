@@ -1016,6 +1016,7 @@ impl GlobalEnvironment {
                 .refresh_hir_names(&source_modules, &project.bindings);
         }
 
+        let mut occurrences = HashMap::new();
         let result = (|| {
             for (position, step) in project.order.iter().enumerate().take(end).skip(start) {
                 if !selected.contains(&position) {
@@ -1034,12 +1035,22 @@ impl GlobalEnvironment {
                 self.module_manager.moveto(module_id);
                 progress(crate::CheckStepProgress::Started(position));
                 let started = std::time::Instant::now();
+                let label = match (step, &module.body) {
+                    (resolve::CheckStep::Declaration { index, .. }, ModuleBody::Inline(items)) => {
+                        modules::declaration_profile_label(&items[*index])
+                    }
+                    _ => "parameters".to_owned(),
+                };
+                let occurrence = occurrences.entry((*id, label.clone())).or_insert(0);
+                self.crate_env.creation_site = Some((*id, label, *occurrence, 0));
+                *occurrence += 1;
                 let result = match *step {
                     resolve::CheckStep::Parameters(_) => self.elaborate_module_parameters(module),
                     resolve::CheckStep::Declaration { index, .. } => {
                         self.elaborate_module_declaration(module, index)
                     }
                 };
+                self.crate_env.creation_site = None;
                 progress(crate::CheckStepProgress::Finished {
                     position,
                     elapsed: started.elapsed(),

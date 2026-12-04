@@ -64,7 +64,6 @@ pub(super) fn labels(
     catalog: &ArtifactCatalog,
     dependencies: &BTreeSet<ArtifactOwner>,
     input: ArtifactOwner,
-    artifact: ArtifactOwner,
 ) -> artifact::Result<BTreeMap<Identity, Reference>> {
     let mut references: BTreeMap<_, _> = identities
         .iter()
@@ -94,28 +93,8 @@ pub(super) fn labels(
             Ok::<(), Error>(())
         }};
     }
-    let mut ordinal: BTreeMap<String, u64> = BTreeMap::new();
-    for id in resolver.owned_ids() {
-        let next = ordinal.entry(id.space().into()).or_default();
-        let space = [
-            "resolve.module",
-            "resolve.binding",
-            "resolve.macro",
-            "resolve.expression",
-            "resolve.hygiene",
-        ]
-        .iter()
-        .position(|space| *space == id.space())
-        .expect("resolver identity space") as u8;
-        put!(
-            id.clone(),
-            Label::Resolver {
-                space,
-                ordinal: *next
-            },
-            &mut labels
-        )?;
-        *next += 1;
+    for (id, site) in resolver.semantic_ids() {
+        put!(id, Label::Digest(site), &mut labels)?;
     }
     let mut sources: Vec<_> = workspace.modules.iter().collect();
     sources.sort_by_key(|(hir, _)| hir.0);
@@ -126,28 +105,88 @@ pub(super) fn labels(
             &mut labels
         )?;
     }
-    let mut generated: BTreeMap<Label, u64> = BTreeMap::new();
     for (id, module) in &workspace.raw.modules {
-        if labels.contains_key(&identity(id)) {
-            continue;
+        if !labels.contains_key(&identity(id)) {
+            let site = module
+                .creation
+                .as_ref()
+                .ok_or_else(|| Error("namespace creation site missing".into()))?;
+            put!(
+                identity(id),
+                structural(&("namespace", site.clone()), &labels)?,
+                &mut labels
+            )?;
         }
-        let owner = workspace
-            .raw
-            .checking_scopes
-            .get(id)
-            .copied()
-            .or(module.parent())
-            .ok_or_else(|| Error("generated namespace has no owning scope".into()))?;
-        let owner_label = *labels
-            .get(&identity(&owner))
-            .ok_or_else(|| Error("generated namespace owner missing".into()))?;
-        let ordinal = generated.entry(owner_label).or_default();
-        put!(
-            identity(id),
-            hash(&("generated-module", artifact, owner_label, *ordinal))?,
-            &mut labels
-        )?;
-        *ordinal += 1;
+    }
+    let mut members = BTreeMap::new();
+    let mut definitions = rustc_hash::FxHashMap::default();
+    let mut owners: BTreeSet<_> = workspace
+        .raw
+        .kernel_definitions
+        .iter()
+        .map(|(raw, _)| raw.module.0)
+        .collect();
+    for id in identities {
+        if let Identity::Scalar { space, value } = id
+            && matches!(space.as_str(), "inductive" | "datatype" | "parameter")
+            && !references.contains_key(id)
+        {
+            owners.insert((value >> 32) as u32);
+        }
+    }
+    for owner in owners {
+        use crate::raw::environment::ModuleItem;
+        let owner = crate::raw::ids::ModuleId(owner);
+        let module = environment.crate_env.module(owner);
+        for (position, parameter) in module.parameters().iter().enumerate() {
+            members.insert(
+                Identity::scalar("parameter", (u64::from(owner.0) << 32) | position as u64),
+                environment.crate_env.symbol(parameter.name).to_owned(),
+            );
+        }
+        for item in module.items() {
+            let associated = match item {
+                ModuleItem::Definition { definition, name } => {
+                    definitions.insert(*definition, name.to_string());
+                    continue;
+                }
+                ModuleItem::Record {
+                    inductive,
+                    associated_definitions,
+                    ..
+                }
+                | ModuleItem::Inductive {
+                    inductive,
+                    associated_definitions,
+                    ..
+                } => {
+                    members.insert(
+                        identity(&kernel::ids::InductiveId::from(*inductive)),
+                        item.name().to_owned(),
+                    );
+                    associated_definitions
+                }
+                ModuleItem::ProgramInductive {
+                    inductive,
+                    reflected,
+                    associated_definitions,
+                    ..
+                } => {
+                    members.insert(
+                        identity(&kernel::ids::ProgramInductiveId::from(*inductive)),
+                        item.name().to_owned(),
+                    );
+                    members.insert(
+                        identity(&kernel::ids::InductiveId::from(*reflected)),
+                        item.name().to_owned(),
+                    );
+                    associated_definitions
+                }
+            };
+            for (name, id) in associated.iter() {
+                definitions.insert(*id, format!("{}::{name}", item.name()));
+            }
+        }
     }
     for id in identities {
         if references.contains_key(id) || builtin(id) {
@@ -159,11 +198,10 @@ pub(super) fn labels(
             let module = labels
                 .get(&Identity::scalar("raw.module", value >> 32))
                 .ok_or_else(|| Error("nominal owning module missing".into()))?;
-            put!(
-                id.clone(),
-                hash(&(space, module, value & 0xffff_ffff))?,
-                &mut labels
-            )?;
+            let member = members
+                .get(id)
+                .ok_or_else(|| Error(format!("nominal member missing: {id:?}")))?;
+            put!(id.clone(), hash(&(space, module, member))?, &mut labels)?;
         }
     }
     // Index symbol metadata once: looking through both tables for each symbol
@@ -189,21 +227,7 @@ pub(super) fn labels(
             let (name, interned) = environment.crate_env.exported_symbol(symbol);
             let binding = symbol_bindings.get(&symbol).copied();
             let label = match binding {
-                Some(binding) => match references.get(&identity(&binding)) {
-                    Some(Reference {
-                        owner,
-                        local: Label::Resolver { space, ordinal },
-                    }) if *owner == input => Label::BindingSymbol {
-                        space: *space,
-                        ordinal: *ordinal,
-                        index: if binding.0 & (1 << 63) != 0 {
-                            binding.0 as u32
-                        } else {
-                            0
-                        },
-                    },
-                    _ => structural(&("binding-symbol".to_string(), binding), &labels)?,
-                },
+                Some(binding) => structural(&("binding-symbol".to_string(), binding), &labels)?,
                 None => structural(&name, &labels)?,
             };
             put!(id.clone(), label, &mut labels)?;
@@ -217,7 +241,17 @@ pub(super) fn labels(
         if !references.contains_key(&id) {
             put!(
                 id,
-                structural(&("definition".to_string(), *raw), &labels)?,
+                structural(
+                    &(
+                        "definition".to_string(),
+                        raw.module,
+                        definitions
+                            .get(raw)
+                            .ok_or_else(|| Error(format!("definition name missing: {raw:?}")))?
+                            .clone()
+                    ),
+                    &labels
+                )?,
                 &mut labels
             )?;
         }
@@ -269,9 +303,7 @@ pub(super) fn labels(
                         macro_rules! fingerprint {
                             ($field:ident, $memo:ident) => {
                                 map.$field.fingerprint(&mut $memo, |value| {
-                                    let Label::Digest(digest) = structural(value, &labels)? else {
-                                        unreachable!()
-                                    };
+                                    let Label::Digest(digest) = structural(value, &labels)?;
                                     Ok(digest)
                                 })?
                             };
@@ -319,33 +351,14 @@ pub(super) fn labels(
     {
         put!(
             identity(snapshot),
-            structural(
-                &("remapping-snapshot".to_string(), artifact, *remapping),
-                &labels
-            )?,
+            structural(&("remapping-snapshot".to_string(), *remapping), &labels)?,
             &mut labels
         )?;
     }
-    // Non-nominal implementation tables may be separate for distinct coverage
-    // artifacts. Their references still have explicit ownership and relocation.
-    let mut ordinal: BTreeMap<String, u64> = BTreeMap::new();
-    let own_input = BTreeSet::from([input]);
     for id in identities {
-        if references.contains_key(id) || builtin(id) || id.space() == "expression" {
-            continue;
+        if !references.contains_key(id) && !builtin(id) && id.space() != "expression" {
+            return Err(Error(format!("no semantic origin for {id:?}")));
         }
-        if let Some(reference) = catalog.reference(id, &own_input) {
-            labels.insert(id.clone(), hash(&reference)?);
-            references.insert(id.clone(), reference);
-            continue;
-        }
-        let next = ordinal.entry(id.space().into()).or_default();
-        put!(
-            id.clone(),
-            hash(&(artifact, id.space(), *next))?,
-            &mut labels
-        )?;
-        *next += 1;
     }
     for (expression, node) in &workspace.graph.nodes {
         let id = identity_of_expression(*expression);
