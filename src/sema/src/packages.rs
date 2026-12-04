@@ -645,6 +645,9 @@ impl Database {
             if complete {
                 let mut active = BTreeSet::new();
                 for (index, closure) in closures.iter().enumerate() {
+                    if !requested.contains(&graph.indices[&vec![packages[index].name.clone()]]) {
+                        continue;
+                    }
                     if !active.is_subset(closure) {
                         earlier.extend(run.results(run.verified.iter().map(|p| graph.indices[p])));
                         run.checker = PackageChecker::default();

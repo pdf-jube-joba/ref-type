@@ -912,3 +912,45 @@ fn swapping_inherited_math_macro_precedence_invalidates_the_external_child() {
     assert!(!cold.is_success(), "{cold:?}");
     assert_eq!(warm, cold);
 }
+
+#[test]
+fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
+    let cache = Cache::new();
+    let mut workspace = SourceSnapshot::new("/virtual");
+    let source = project("app");
+    for (path, file) in source.files() {
+        workspace.insert(path, file.text.clone());
+    }
+    workspace.insert(
+        "/virtual/ref.toml",
+        "[workspace]\npackages=['app','broken']",
+    );
+    workspace.insert("/virtual/broken/ref.toml", "[package]\nname='broken'");
+    workspace.insert(
+        "/virtual/broken/src/root.ref",
+        r"\definition bad: \Prop := \Set;",
+    );
+    let path = ["app".into()];
+    let mut db = Database::with_cache(&cache.0);
+    let only = CheckOptions {
+        module_only: true,
+        ..Default::default()
+    };
+    assert!(
+        db.module_with_options(&workspace, &path, &only)
+            .is_success()
+    );
+    assert_eq!(db.stats().package_writes, 0);
+    let build = db.module_with_options(&workspace, &path, &Default::default());
+    assert!(build.is_success(), "{build:?}");
+    assert!(build.modules.iter().all(|m| m.path[0] != "broken"));
+    assert_eq!(db.stats().package_writes, 2);
+    let mut reopened = Database::with_cache(&cache.0);
+    assert_eq!(
+        reopened.module_with_options(&workspace, &path, &Default::default()),
+        build
+    );
+    assert_eq!(reopened.stats().checked_steps, 0);
+    assert_eq!(reopened.stats().package_hits, 2);
+    assert!(!reopened.check(&workspace).is_success());
+}

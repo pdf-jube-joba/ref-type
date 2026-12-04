@@ -235,7 +235,8 @@ impl Database {
         options: &CheckOptions,
     ) -> Arc<SemanticResult> {
         elaboration::diagnostics::with_diagnostic_mode(options.diagnostics, || {
-            self.query(snapshot, options, false, |unit| {
+            let complete_package = path.len() == 1 && !options.module_only;
+            self.query(snapshot, options, complete_package, |unit| {
                 unit.path == path || (!options.module_only && unit.path.starts_with(path))
             })
         })
@@ -330,13 +331,33 @@ impl Database {
                 || (options.force_local
                     && (!package_input || local_packages.contains(&graph.units[index].path[0])))
         };
-        let requested = graph.closure(
+        let targets: BTreeSet<_> = graph
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(index, unit)| select(unit).then_some(index))
+            .collect();
+        let requested = if complete && package_input {
+            let mut packages: BTreeSet<_> = package_info
+                .iter()
+                .filter(|p| targets.contains(&graph.indices[&vec![p.name.clone()]]))
+                .map(|p| p.id.0)
+                .collect();
+            for p in package_info.iter().rev() {
+                if packages.contains(&p.id.0) {
+                    packages.extend(p.dependencies.iter().map(|id| id.0));
+                }
+            }
+            let names: BTreeSet<_> = packages.iter().map(|&i| &package_info[i].name).collect();
             graph
                 .units
                 .iter()
                 .enumerate()
-                .filter_map(|(index, unit)| select(unit).then_some(index)),
-        );
+                .filter_map(|(i, u)| names.contains(&u.path[0]).then_some(i))
+                .collect()
+        } else {
+            graph.closure(targets.iter().copied())
+        };
         let invalid: BTreeSet<_> = graph
             .units
             .iter()
@@ -395,12 +416,6 @@ impl Database {
                     diagnostics,
                 });
             }
-            let targets = graph
-                .units
-                .iter()
-                .enumerate()
-                .filter_map(|(i, u)| select(u).then_some(i))
-                .collect();
             let result = self.check_units(
                 snapshot,
                 options,

@@ -54,7 +54,7 @@ Outside a workspace, caches are stored in the input directory, or the parent dir
 | `--clear-cache` | Clear the cache directory before processing |
 | `--cache-stats` | Print parse, check, reuse, and save counts |
 | `--report-json PATH` | Save acceptance, checking/storage statistics, worker/recovery counts, CPU time, and peak RSS/virtual memory as JSON |
-| `--checkpoint-seconds N` | Mid-package checkpoint interval; default: 30 seconds; 0 saves at every module completion |
+| `--checkpoint-seconds N` | Enable package-build checkpoints at module boundaries after N seconds of work. Use 0 to save at every boundary. |
 | `--stats` | Print raw / kernel node counts and other statistics |
 | `--trace` | Perform verification and print type-checking, registration, and reduction logs |
 | `--diagnostics compact` / `detailed` | Select diagnostic detail |
@@ -63,28 +63,21 @@ The JSON `execution` section distinguishes duplicate source checks (`duplicate_s
 Interruption, time-limit termination, and termination due to OS memory exhaustion or an external SIGKILL are recorded as `interrupted`, `time-limit`, and `memory-limit`, respectively.
 `last_module` and `last_checkpoint` identify the position reached on abnormal exit.
 
-Without `--module`, all modules in the entry point and loaded dependencies are checked.
-With it, checking is limited to that module, its children, and their references.
-`--module-only` limits checking to the module itself and its references; duplicate module names are distinguished by paths such as `Name#2` from `--list-modules`.
-`--full-check-local` does not change the scope; it forces rechecking of the entry package or workspace members.
-Normal checks also verify dependencies' current contents.
+Ordinary checks use typed caching by default. A directory check such as `cli path/to/package` builds the complete package and its dependencies. A complete package can then supply verified definitions to other packages. A workspace build checks all members.
 
-On Linux, one worker retains the package-checking session while a supervisor monitors resources and progress.
-The worker shares verified dependency declarations and namespaces and persists or spills expression graphs page by page.
-Expression pages evicted from RAM are written directly to `refcache/objects/` through the same store used by checkpoints.
-They use the store's checksums, leases, and garbage collection and are loaded again when needed.
-The expression-page RAM budget defaults to 128 MiB and is configurable with `REF_TYPE_GRAPH_RESIDENT_MIB`.
-This budget covers expression pages; it is not a limit on the process's total RAM.
-The CLI uses Rust's standard allocator.
-After abnormal termination, the same request resumes if a new checkpoint has been published.
-Published checkpoints are transferred to normal storage even on interruption.
-Explicit total time limits and user interruptions do not trigger automatic resumption.
+Selecting a package root with `--module example` also builds that complete package and its declared dependencies. Adding `--module-only` to the package root selects just its root scope and references.
+
+Passing `--module example.Main` selects an editing request for that module, its children and their dependencies. Add `--module-only` to exclude unrelated children. The checker can import complete external packages and restore verified dependencies from an editing cache. It checks the requested leaf in that environment. A successful editing request certifies only the covered modules. Use qualified paths such as `Name#2` from `--list-modules` for duplicate names.
+
+The first v0.1.4 check uses a new `typed-units-v1/` directory under the chosen cache directory and rebuilds the necessary typed state. Older caches remain on disk. Later checks validate the checker, settings, manifests, scope, source and dependency identities before reusing stored types. Changes to visible headers or source locations can cause conservative misses.
+
+On Linux a supervisor monitors package workers. Ordinary builds retain completed scope artifacts. For an interruptible long build, pass `--checkpoint-seconds N` to save a verified package prefix at module boundaries. A later matching build can import that prefix. Focused checks can reuse a completed dependency projection even when a leaf needs to be checked again. Pending v0.1.3 worker state cannot resume under v0.1.4. Live kernel expression pages remain in worker memory, so large cold builds can need more RAM than a build using the former disk spill mechanism. After worker failure, automatic recovery requires a newly saved checkpoint. An explicit time limit or user interruption ends that invocation.
 The source snapshot is fixed during execution; source changes require another run.
 The report's `source_steps` counts completed source-checking steps, `duplicate_source_steps` counts repeated checks within the run, and `lost_steps` counts progress beyond the checkpoint lost during recovery.
 Index size, resident page size, and spill volume in `checking.session.graph` are recorded separately from OS RSS and virtual memory.
 
 The [CLI integration tests](cli/tests/implementation.rs) cover cache publication failures and checkpoint recovery.
-The [graph-store test](sema/src/graph_store.rs) checks that evicted pages use `refcache` and survive cache collection.
+The [typed-unit measurements](../benchmarks/cache/typed_units/design.md) cover cold build cost, warm dependency reuse and measured limits.
 
 To check a saved version while continuing to edit, explicitly use a snapshot.
 Saved file identities and contents fix the check without copying sources to another directory, allowing unchanged dependency caches to be reused.
@@ -99,15 +92,8 @@ Use the same input location as when the snapshot was saved.
 Diagnostics refer to saved sources; if the input JSON changes during checking, another run is required.
 Normal checks continue to detect source changes during execution.
 
-Cache matching includes the implementation, configuration, sources, manifests, dependency inputs, and checking scope.
-Unchanged results are reused; dependency environments are restored for later package checks.
-Checking can resume from checkpoints at module-completion boundaries.
-Save-cost-based waiting is capped by the interval specified by `--checkpoint-seconds`.
-`--full-check` and entry-point `--full-check-local` recheck forced scopes without carrying over results from past verification generations.
-Recovery within the same run uses checkpoints saved in that generation.
-`--full-check` starts a new generation without reusing saved verification results and shares declarations completed in that run with later requests.
+`--full-check` forces fresh verification of the requested scope. `--full-check-local` forces the entry package or workspace members while allowing reuse of verified external dependencies.
 When the budget is exceeded, artifacts in use and their dependencies are protected while unused artifacts are collected.
-See [sema](sema/README.md#reuse) for storage formats and APIs.
 
 `--cache-stats` prints query, I/O, compression, restoration, save-failure, and collection statistics.
 `environment_hits` counts environment restorations, `restored_modules` counts modules skipped through restoration, and `package_hits` counts package artifact reuse.
@@ -144,7 +130,7 @@ REF_TYPE_PROFILE_DECLARATIONS=1 cargo run -p cli -- /path/to/package --no-cache
 | `REF_TYPE_PROFILE_CONVERSION=1` | Comparison counts, inputs, and current terms for long-running type-convertibility checks |
 | `REF_TYPE_PROFILE_PHASES=1` | Time and RSS for each phase |
 | `REF_TYPE_PROFILE_STORAGE=1` | Retention and I/O for checking steps, declaration cells, substitution tables, and expression pages |
-| `REF_TYPE_GRAPH_RESIDENT_MIB=N` | Resident expression-page budget; native default: 128 MiB; minimum: 1 MiB |
+| `REF_TYPE_GRAPH_RESIDENT_MIB=N` | Expression-page budget for embedders that supply a graph store. The CLI keeps live pages in memory. |
 | `REF_TYPE_PROFILE_MODULES=1` | Module loading, instantiation, and recovery |
 | `REF_TYPE_PROFILE_PROGRESS=1` | Live phases, module start/completion, completion counts, and elapsed seconds |
 | `REF_TYPE_PROFILE_NAMESPACES=1` | Import namespace and ID mapping counts |
