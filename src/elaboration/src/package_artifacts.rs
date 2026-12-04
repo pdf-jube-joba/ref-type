@@ -227,7 +227,7 @@ impl PackageArtifact {
         }
         let (header, _): (ArtifactHeader, _) =
             postcard::take_from_bytes(&self.resolver).map_err(error)?;
-        if header.version != 4 {
+        if header.version != 5 {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         Ok(header)
@@ -263,6 +263,7 @@ struct ResolverObject {
     input: ArtifactOwner,
     dependencies: Vec<ArtifactOwner>,
     pending: bool,
+    supplies_catalog: bool,
     completed_steps: usize,
     checked_steps: Vec<usize>,
     references: Vec<(Identity, Reference)>,
@@ -351,6 +352,7 @@ impl PackageChecker {
         package: &PackageArtifact,
         catalog: &mut ArtifactCatalog,
         retain_catalog: bool,
+        boundary: Option<&mut ArtifactBoundary>,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
         modules: impl Fn(&[String]) -> Option<Module>,
     ) -> artifact::Result<()> {
@@ -361,6 +363,7 @@ impl PackageChecker {
                 Self::restore(&self.checkpoint().map_err(error)?, &sources)
                     .ok_or_else(|| Error("cannot stage verified unit".into()))?
             };
+        let origin = boundary.as_ref().map(|_| staged.artifact_boundary());
         let (mut staged, updated) = staged.import_package_state_owned(
             package,
             catalog.clone(),
@@ -371,6 +374,9 @@ impl PackageChecker {
         staged
             .attach_deferred(modules)
             .ok_or_else(|| Error("missing deferred source".into()))?;
+        if let Some((boundary, origin)) = boundary.zip(origin) {
+            *boundary = origin;
+        }
         *self = staged;
         if retain_catalog {
             *catalog = updated;
@@ -462,8 +468,13 @@ impl PackageChecker {
         let decoding = crate::profiling::Phase::start("artifact.decode");
         let mut resolver: ResolverObject =
             postcard::from_bytes(&package.resolver).map_err(error)?;
-        if resolver.version != 4 {
+        if resolver.version != 5 {
             return Err(Error("unsupported resolver artifact version".into()));
+        }
+        if retain_catalog && !resolver.supplies_catalog {
+            return Err(Error(
+                "editing projection cannot supply a package catalog".into(),
+            ));
         }
         if resolver.pending != resume {
             return Err(Error("package artifact/checkpoint kind mismatch".into()));
@@ -796,7 +807,7 @@ impl State<'_> {
         let mut header: Vec<_> = references
             .iter()
             .filter(|(identity, reference)| {
-                identity.space() != "expression" || reference.owner != input
+                reference.owner != input || (retain_catalog && identity.space() != "expression")
             })
             .map(|(identity, reference)| {
                 (
@@ -812,7 +823,8 @@ impl State<'_> {
         let serialization_phase = crate::profiling::Phase::start("artifact.serialize");
         let resolver_bytes = artifact::canonical::to_vec_detailed(
             &ResolverObject {
-                version: 4,
+                version: 5,
+                supplies_catalog: retain_catalog,
                 owner,
                 input,
                 dependencies: exact_dependencies,
@@ -1311,23 +1323,12 @@ mod tests {
 
     #[test]
     fn unverified_steps_cannot_be_published_as_a_complete_unit() {
-        let source = r"\module Parts {
-            \inductive T: \Set := | zero: T;
-            \module Box(A: \Set) { \definition apply[x: A]: A := x; }
-            \import Box[A := T] \as Common;
-            \module Left { \definition left: T := Common.apply T::zero; }
-            \module Right {
-                \import \root.Parts[].Box[A := T] \as Extra;
-                \definition right: T := Extra.apply T::zero;
-            }
-            \module Later { \definition later: T := Common.apply T::zero; }
-        }";
+        let source = r"\module Parts { \definition P: \Prop := \forall (T: \Prop) -> T -> T; }";
         let module = syntax::parse::str_parse_modules(source).unwrap().remove(0);
         let mut checker = PackageChecker::default();
         let boundary = checker.artifact_boundary();
-        let selected = BTreeSet::from([vec!["Parts".into(), "Left".into()]]);
         checker
-            .append_selected_with_checkpoints(&module, &selected, None, |_| {})
+            .resolve_selection(&module, &BTreeSet::from([vec!["Parts".into()]]))
             .unwrap();
         assert!(
             checker

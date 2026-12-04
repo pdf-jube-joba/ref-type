@@ -126,7 +126,13 @@ impl Run<'_, '_> {
         result
     }
 
-    fn restore(&mut self, owner: Fingerprint, required: &Paths, complete: bool) -> bool {
+    fn restore(
+        &mut self,
+        owner: Fingerprint,
+        required: &Paths,
+        complete: bool,
+        boundary: Option<&mut ArtifactBoundary>,
+    ) -> bool {
         let matches = |manifest: &StoreManifest| {
             manifest.input == if complete { owner } else { self.family() }
                 && manifest.results.is_empty()
@@ -170,6 +176,7 @@ impl Run<'_, '_> {
             &artifact,
             &mut self.catalog,
             complete,
+            boundary,
             |id| self.snapshot.source(&id.0).cloned(),
             |p| {
                 Some(
@@ -304,14 +311,17 @@ impl Run<'_, '_> {
             .collect();
         let owner = hash(&(b"package", &package.instance));
         self.inputs.namespace = owner;
-        if force || !self.restore(owner, &paths, true) {
-            let boundary = self.checker.artifact_boundary();
+        if force || !self.restore(owner, &paths, true, None) {
+            let mut boundary = self.checker.artifact_boundary();
+            let key = hash(&(b"build-progress", owner));
+            let prior = self.verified.clone();
+            let resumed = !force
+                && self.db.disk.is_some()
+                && self.restore(key, &Paths::new(), false, Some(&mut boundary));
+            if resumed {
+                self.db.stats.checkpoint_hits += 1;
+            }
             if let Some(interval) = self.checkpoint_interval.filter(|_| self.db.disk.is_some()) {
-                let key = hash(&(b"build-progress", owner));
-                let prior = self.verified.clone();
-                if !force && self.restore(key, &Paths::new(), false) {
-                    self.db.stats.checkpoint_hits += 1;
-                }
                 let mut last = std::time::Instant::now();
                 for path in graph
                     .units
@@ -336,7 +346,7 @@ impl Run<'_, '_> {
                         last = std::time::Instant::now();
                     }
                 }
-            } else {
+            } else if !resumed {
                 let shared: Paths = graph
                     .units
                     .iter()
@@ -348,7 +358,7 @@ impl Run<'_, '_> {
                     .collect();
                 if !shared.is_empty() && shared != paths {
                     let incremental = hash(&(self.family(), &shared));
-                    self.dependencies(&[root], shared, &boundary, incremental, force)?;
+                    self.dependencies(&[root], shared, &mut boundary, incremental, force)?;
                 }
             }
             self.check(root, &paths)?;
@@ -399,6 +409,7 @@ impl Run<'_, '_> {
                         &b.ty,
                     ))
             });
+            Arc::make_mut(&mut result.declarations).dedup();
             Arc::make_mut(&mut result.references).sort_by(|a, b| {
                 (a.location.range.start, a.location.range.end, &a.target).cmp(&(
                     b.location.range.start,
@@ -413,11 +424,11 @@ impl Run<'_, '_> {
         &mut self,
         roots: &[&syntax::Module],
         selected: Paths,
-        base: &ArtifactBoundary,
+        base: &mut ArtifactBoundary,
         owner: Fingerprint,
         force: bool,
     ) -> Result<(), elaboration::Diagnostic> {
-        if !force && self.restore(owner, &selected, false) {
+        if !force && self.restore(owner, &selected, false, Some(base)) {
             return Ok(());
         }
         let prior = self.verified.clone();
@@ -444,6 +455,7 @@ impl Run<'_, '_> {
                     candidate.key,
                     &candidate.coverage.into_iter().collect(),
                     false,
+                    Some(base),
                 ) {
                     break;
                 }
@@ -625,11 +637,14 @@ impl Database {
                         && !selected_packages.contains(packages[i].name.as_str())
                         && !options.force
                         && !options.collect_statistics
-                        && all.iter().all(|p| requested.contains(&graph.indices[p]))
+                        && all.iter().any(|p| requested.contains(&graph.indices[p]))
                     {
                         run.inputs.context = contexts[i];
                         run.inputs.namespace = hash(&(b"package", &packages[i].instance));
-                        if run.restore(run.inputs.namespace, &all, true) {
+                        if run.restore(run.inputs.namespace, &all, true, None) {
+                            run.verified.retain(|p| {
+                                p[0] != packages[i].name || requested.contains(&graph.indices[p])
+                            });
                             imported.insert(&packages[i].name, build_keys[i]);
                             continue;
                         }
@@ -658,7 +673,7 @@ impl Database {
                     [single] => hash(&(b"package", single)),
                     _ => hash(&(b"projection", instances)),
                 };
-                let base = run.checker.artifact_boundary();
+                let mut base = run.checker.artifact_boundary();
                 if roots.len() == 1 {
                     let i = packages
                         .iter()
@@ -668,7 +683,7 @@ impl Database {
                 }
                 let owner = hash(&(run.family(), &shared));
                 let force = options.force || options.collect_statistics || options.force_local;
-                run.dependencies(&roots, shared, &base, owner, force)?;
+                run.dependencies(&roots, shared, &mut base, owner, force)?;
                 for root in roots {
                     let paths: Paths = targets
                         .iter()
