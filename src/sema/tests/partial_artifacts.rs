@@ -45,6 +45,7 @@ fn overlapping_projections_verify_the_union_before_building_a_package() {
                 &CheckOptions::default(),
             );
             assert!(result.is_success(), "{name}: {result:?}");
+            assert_eq!(database.stats().package_writes, 0);
             assert!(result.modules.iter().all(|module| module.path.len() == 1
                 || module.path[1] == name
                 || module.path[1] == "Common"));
@@ -54,7 +55,7 @@ fn overlapping_projections_verify_the_union_before_building_a_package() {
             union.module_with_options(&snapshot, &["base".into()], &CheckOptions::default());
         assert!(combined.is_success(), "{combined:?}");
         assert!(union.stats().checked_modules > 0);
-        assert_eq!(union.stats().package_writes, 0);
+        assert_eq!(union.stats().package_writes, 1);
         let mut consumer = Database::with_cache(&cache.0);
         let result = consumer.check(&snapshot);
         assert!(result.is_success(), "{result:?}");
@@ -68,7 +69,8 @@ fn overlapping_projections_verify_the_union_before_building_a_package() {
                 }
             )
         );
-        assert!(consumer.stats().package_writes >= 2);
+        assert_eq!(consumer.stats().package_hits, 1);
+        assert_eq!(consumer.stats().package_writes, 1);
         let mut warm = Database::with_cache(&cache.0);
         assert_eq!(warm.check(&snapshot), result);
         assert_eq!(warm.stats().checked_modules, 0);

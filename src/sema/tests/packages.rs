@@ -399,7 +399,8 @@ fn forced_local_check_restores_dependencies_and_partial_queries_remain_partial()
     );
     let partial_cache = Cache::new();
     let mut partial = Database::with_cache(&partial_cache.0);
-    let selected = partial.module_with_options(&broken, &["app".into()], &Default::default());
+    let selected =
+        partial.module_with_options(&broken, &["app".into(), "Main".into()], &Default::default());
     assert!(selected.is_success(), "{selected:?}");
     let mut full = Database::with_cache(&partial_cache.0);
     let failed = full.check(&broken);
@@ -928,7 +929,7 @@ fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
     workspace.insert("/virtual/broken/ref.toml", "[package]\nname='broken'");
     workspace.insert(
         "/virtual/broken/src/root.ref",
-        r"\definition bad: \Prop := \Set;",
+        r"\module Bad { \definition bad: \Prop := \Set; }",
     );
     let path = ["app".into()];
     let mut db = Database::with_cache(&cache.0);
@@ -936,10 +937,8 @@ fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
         module_only: true,
         ..Default::default()
     };
-    assert!(
-        db.module_with_options(&workspace, &path, &only)
-            .is_success()
-    );
+    let partial = db.module_with_options(&workspace, &path, &only);
+    assert!(partial.is_success(), "{partial:?}");
     assert_eq!(db.stats().package_writes, 0);
     let build = db.module_with_options(&workspace, &path, &Default::default());
     assert!(build.is_success(), "{build:?}");
