@@ -176,6 +176,12 @@ impl Session {
         let own_module = |id: &ModuleId| (boundary.counters[0]..ends[0]).contains(&(id.0 as u64));
         let own_binding = |id: &BindingId| (boundary.counters[1]..ends[1]).contains(&id.0);
         let mut data = Resolver {
+            selected_modules: r
+                .selected_modules
+                .iter()
+                .filter(|(from, _)| own_module(from))
+                .copied()
+                .collect(),
             declarations: r.declarations[boundary.declarations..].to_vec(),
             references: RefCell::new(r.references.borrow()[boundary.references..].to_vec()),
             order: r.order[boundary.order..].to_vec(),
@@ -355,6 +361,27 @@ impl Session {
         })
     }
 
+    pub fn match_resolved(
+        &self,
+        package: &PackageExport,
+        relocation: &mut Relocation,
+    ) -> artifact::Result<()> {
+        let sites = self.resolver.sites.borrow();
+        let mut current = HashMap::new();
+        for (index, space) in SPACES.iter().enumerate() {
+            let offset = u64::from(index == 0);
+            for (ordinal, site) in sites.entries[index].iter().enumerate() {
+                current.insert((*space, site.digest()), ordinal as u64 + offset);
+            }
+        }
+        for (id, digest) in package.semantic_ids() {
+            let target = current
+                .get(&(id.space(), digest))
+                .ok_or_else(|| artifact::Error(format!("missing resolved site {id:?}")))?;
+            relocation.insert_identity(id.clone(), Identity::scalar(id.space(), *target))?;
+        }
+        Ok(())
+    }
     /// Reserve all package identities before relocating any forward references.
     /// Reservation only updates the caller's map; a rejected import leaves this
     /// session unchanged.
@@ -619,6 +646,7 @@ impl Session {
         r.parameter_signatures.extend(data.parameter_signatures);
         r.front_definitions.extend(data.front_definitions);
         r.structure_values.extend(data.structure_values);
+        r.selected_modules.extend(data.selected_modules);
         Arc::make_mut(&mut r.imports).extend(Arc::unwrap_or_clone(data.imports));
         Arc::make_mut(&mut r.global_bindings).extend(Arc::unwrap_or_clone(data.global_bindings));
         r.computation_bindings.extend(data.computation_bindings);

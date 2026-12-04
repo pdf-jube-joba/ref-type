@@ -415,6 +415,18 @@ impl Database {
             progress.finish(result.is_success());
             return result;
         }
+        if self.disk.is_some()
+            && !options.force
+            && !options.force_local
+            && !options.collect_statistics
+            && !options.skip_environment_cache
+            && diagnostics.is_empty()
+            && let Some(verified) =
+                self.standalone_units(snapshot, options, &graph, &requested, &mut progress)
+        {
+            progress.finish(true);
+            return verified;
+        }
         let mut settings = format!(
             "{}\n{}\n{}",
             env!("REF_SEMA_REVISION"),
@@ -803,6 +815,32 @@ fn collect_analysis(
                 text: output.text.clone(),
             });
         }
+    }
+    for result in results.values_mut() {
+        Arc::make_mut(&mut result.declarations).sort_by(|a, b| {
+            (
+                a.location.range.start,
+                a.location.range.end,
+                &a.id,
+                &a.kind,
+                &a.ty,
+            )
+                .cmp(&(
+                    b.location.range.start,
+                    b.location.range.end,
+                    &b.id,
+                    &b.kind,
+                    &b.ty,
+                ))
+        });
+        Arc::make_mut(&mut result.declarations).dedup();
+        Arc::make_mut(&mut result.references).sort_by(|a, b| {
+            (a.location.range.start, a.location.range.end, &a.target).cmp(&(
+                b.location.range.start,
+                b.location.range.end,
+                &b.target,
+            ))
+        });
     }
 }
 

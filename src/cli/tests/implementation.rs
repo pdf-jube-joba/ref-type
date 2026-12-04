@@ -698,7 +698,7 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     );
     fixture.write(
         "app/src/root.ref",
-        r"\module Left; \module Right; \module User;",
+        r"\module Left; \module Right; \module User; \module Consumer;",
     );
     fixture.write(
         "app/src/Right.ref",
@@ -707,6 +707,10 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     fixture.write(
         "app/src/User.ref",
         r"\import \root.Left[] \as L; \definition id[x: L.P]: L.P := x;",
+    );
+    fixture.write(
+        "app/src/Consumer.ref",
+        r"\import \root.User[] \as U; \infer U.id;",
     );
     let left = "app/src/Left.ref";
     fixture.write(
@@ -731,6 +735,7 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
         verified,
         paths(&serde_json::json!([
             ["app"],
+            ["app", "Consumer"],
             ["app", "Left"],
             ["app", "Right"],
             ["app", "User"],
@@ -747,17 +752,24 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     let (edited, report) = check("cache");
     assert!(edited.status.success(), "{}", output_details(&edited));
     assert_eq!(
-        report["checked_modules"],
-        serde_json::json!([["app", "Left"], ["app", "User"]])
+        paths(&report["checked_modules"]),
+        paths(&serde_json::json!([
+            ["app", "Left"],
+            ["app", "User"],
+            ["app", "Consumer"]
+        ]))
     );
     assert_eq!(paths(&report["verified_modules"]), verified);
+    let (empty_edit, cold_report) = check("empty-edit");
+    assert_eq!(edited.stdout, empty_edit.stdout);
+    assert_eq!(paths(&cold_report["verified_modules"]), verified);
     fixture.write(
         left,
         r"\import base.Core[] \as B; \definition P: \Prop := B.True;",
     );
     fixture.write(
         "app/src/User.ref",
-        r"\import \root.Left[] \as L; \definition witness: L.P := \fun (A: \Prop)(a: A) => a;",
+        r"\import \root.Left[] \as L; \definition id: L.P := \fun (A: \Prop)(a: A) => a;",
     );
     assert!(check("cache").0.status.success());
     fixture.write(
@@ -770,4 +782,58 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     assert_eq!(report["outcome"], "rejected");
     assert_eq!(clean["outcome"], "rejected");
     assert_eq!(warm.stderr, empty.stderr);
+    assert_eq!(
+        paths(&report["verified_modules"]),
+        paths(&clean["verified_modules"])
+    );
+}
+
+#[test]
+fn standalone_checked_units_survive_a_new_process_and_keep_partial_scope() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("root.ref", r"\module Base; \module User; \module Other;");
+    fixture.write(
+        "Base.ref",
+        r"\inductive Unit: \Set := | unit: Unit; \module Identity(A: \Set) { \definition id[x: A]: A := x; }",
+    );
+    fixture.write(
+        "Other.ref",
+        r"\definition Truth: \Prop := \forall (P: \Prop) -> P -> P;",
+    );
+    let user = r"\import \root.Base[] \as B; \import B.Identity[A := B.Unit] \as I; \infer I.id;";
+    fixture.write("User.ref", user);
+    let check = |cache: &str, selected: bool| {
+        let mut args = vec!["--cache-dir", cache, "--diagnostics", "compact"];
+        if selected {
+            args.extend(["--module", "User", "--module-only"]);
+        }
+        fixture.check_with_report(&fixture.0.join("root.ref"), &args)
+    };
+    let (seed, _) = check("cache", false);
+    assert!(seed.status.success(), "{}", output_details(&seed));
+    fixture.write("User.ref", &format!("{user} \\infer I.id;"));
+    let (warm, report) = check("cache", false);
+    let (cold, empty) = check("fresh", false);
+    assert!(warm.status.success() && cold.status.success());
+    assert_eq!(warm.stdout, cold.stdout);
+    assert_eq!(report["verified_modules"], empty["verified_modules"]);
+    assert_eq!(report["checking"]["checked_modules"], 1);
+    assert_eq!(report["checking"]["restored_modules"], 3);
+    assert!(
+        report["checking"]["checked_steps"].as_u64().unwrap()
+            < empty["checking"]["checked_steps"].as_u64().unwrap()
+    );
+    assert!(
+        report["storage"]["environment_read_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    fixture.write("Other.ref", r"\definition invalid: \Prop := \Set;");
+    assert!(check("partial", true).0.status.success());
+    let (warm, report) = check("partial", false);
+    let (cold, empty) = check("fresh-error", false);
+    assert!(!warm.status.success() && !cold.status.success());
+    assert_eq!(warm.stderr, cold.stderr);
+    assert_eq!(report["verified_modules"], empty["verified_modules"]);
 }

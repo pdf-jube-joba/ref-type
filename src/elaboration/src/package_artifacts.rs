@@ -384,6 +384,15 @@ impl PackageChecker {
         Ok(())
     }
 
+    pub fn join_verified_unit(
+        self,
+        package: &PackageArtifact,
+        catalog: ArtifactCatalog,
+        sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
+    ) -> artifact::Result<(Self, ArtifactCatalog)> {
+        self.import_state(package, catalog, sources, false, true, true)
+    }
+
     #[cfg(test)]
     fn import_artifact(
         &mut self,
@@ -449,12 +458,24 @@ impl PackageChecker {
     }
 
     fn import_package_state_owned(
+        self,
+        package: &PackageArtifact,
+        catalog: ArtifactCatalog,
+        sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
+        resume: bool,
+        retain_catalog: bool,
+    ) -> artifact::Result<(Self, ArtifactCatalog)> {
+        self.import_state(package, catalog, sources, resume, retain_catalog, false)
+    }
+
+    fn import_state(
         mut self,
         package: &PackageArtifact,
         mut catalog: ArtifactCatalog,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
         resume: bool,
         retain_catalog: bool,
+        resolved: bool,
     ) -> artifact::Result<(Self, ArtifactCatalog)> {
         let _phase = crate::profiling::Phase::start("artifact.import");
         if self.pending {
@@ -527,8 +548,13 @@ impl PackageChecker {
             }
         }
         let mut own_order = resolver.resolver.order().to_vec();
-        self.resolution
-            .reserve_import(&resolver.resolver, &mut relocation)?;
+        if resolved {
+            self.resolution
+                .match_resolved(&resolver.resolver, &mut relocation)?;
+        } else {
+            self.resolution
+                .reserve_import(&resolver.resolver, &mut relocation)?;
+        }
         own_order.relocate(&mut relocation)?;
         self.workspace
             .reserve_artifact(&mut workspace, &mut relocation)
@@ -536,8 +562,10 @@ impl PackageChecker {
         self.workspace
             .import_artifact(workspace, &mut relocation)
             .map_err(|e| Error(format!("import environment: {e}")))?;
-        self.resolution
-            .import_package(resolver.resolver, &mut relocation)?;
+        if !resolved {
+            self.resolution
+                .import_package(resolver.resolver, &mut relocation)?;
+        }
         self.resolution
             .restore_sources(&sources)
             .ok_or_else(|| Error("artifact source missing from snapshot".into()))?;
@@ -549,7 +577,7 @@ impl PackageChecker {
             .first()
             .and_then(|first| order.iter().position(|step| step == first))
             .unwrap_or(end);
-        if order.get(start..start + own_order.len()) != Some(own_order.as_slice()) {
+        if !resolved && order.get(start..start + own_order.len()) != Some(own_order.as_slice()) {
             return Err(Error(
                 "package checking order does not match imported resolver".into(),
             ));
@@ -563,11 +591,28 @@ impl PackageChecker {
         {
             return Err(Error("unit contains unchecked steps".into()));
         }
+        let positions: std::collections::HashMap<_, _> = if resolved {
+            order
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, step)| (step, i))
+                .collect()
+        } else {
+            Default::default()
+        };
         for position in resolver.checked_steps {
             if position >= own_order.len() {
                 return Err(Error("checked step outside package coverage".into()));
             }
-            self.completed.insert(start + position);
+            let target = if resolved {
+                *positions.get(&own_order[position]).ok_or_else(|| {
+                    Error("verified source step absent from resolved program".into())
+                })?
+            } else {
+                start + position
+            };
+            self.completed.insert(target);
         }
         if resolver.completed_steps > own_order.len()
             || (!resume && resolver.completed_steps != own_order.len())

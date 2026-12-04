@@ -5,7 +5,17 @@ pub use syntax::syntax::{
 };
 
 #[derive(
-    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
 )]
 pub struct ModuleId(pub u32);
 artifact::identity!(ModuleId, "resolve.module");

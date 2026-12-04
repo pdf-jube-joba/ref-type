@@ -126,15 +126,15 @@ impl Run<'_, '_> {
         result
     }
 
-    fn restore(
-        &mut self,
+    fn read_unit(
+        &self,
         owner: Fingerprint,
         required: &Paths,
+        family: Fingerprint,
         complete: bool,
-        boundary: Option<&mut ArtifactBoundary>,
-    ) -> bool {
+    ) -> Option<MemoryUnit> {
         let matches = |manifest: &StoreManifest| {
-            manifest.input == if complete { owner } else { self.family() }
+            manifest.input == family
                 && manifest.results.is_empty()
                 && manifest.graph.is_empty()
                 && manifest.checkpoint.is_none()
@@ -147,8 +147,7 @@ impl Run<'_, '_> {
                     .receipt(owner, &manifest.coverage, &manifest.edges)
                     == Some(manifest.validity)
         };
-        let saved = self
-            .db
+        self.db
             .units
             .get(&owner)
             .filter(|u| matches(&u.manifest))
@@ -164,7 +163,18 @@ impl Run<'_, '_> {
                     environment: store.read_object(manifest.environment.as_ref()?).ok()?,
                 });
                 Some(MemoryUnit { manifest, artifact })
-            });
+            })
+    }
+
+    fn restore(
+        &mut self,
+        owner: Fingerprint,
+        required: &Paths,
+        complete: bool,
+        boundary: Option<&mut ArtifactBoundary>,
+    ) -> bool {
+        let family = if complete { owner } else { self.family() };
+        let saved = self.read_unit(owner, required, family, complete);
         let Some(MemoryUnit { manifest, artifact }) = saved else {
             return false;
         };
@@ -205,16 +215,7 @@ impl Run<'_, '_> {
         true
     }
 
-    fn save(
-        &mut self,
-        owner: Fingerprint,
-        boundary: &ArtifactBoundary,
-        coverage: Paths,
-        complete: bool,
-    ) {
-        if !self.store_units {
-            return;
-        }
+    fn edges(&self, coverage: &Paths) -> Vec<(Vec<String>, Vec<String>)> {
         let mut edges = BTreeSet::new();
         let graph = self.inputs.graph;
         let source_path = |path: &[String]| {
@@ -233,7 +234,20 @@ impl Run<'_, '_> {
                 edges.insert((from.clone(), to.clone()));
             }
         });
-        let edges: Vec<_> = edges.into_iter().collect();
+        edges.into_iter().collect()
+    }
+
+    fn save(
+        &mut self,
+        owner: Fingerprint,
+        boundary: &ArtifactBoundary,
+        coverage: Paths,
+        complete: bool,
+    ) {
+        if !self.store_units {
+            return;
+        }
+        let edges = self.edges(&coverage);
         let coverage: Vec<_> = coverage.into_iter().collect();
         let Some(validity) = self.inputs.receipt(owner, &coverage, &edges) else {
             return;
@@ -347,18 +361,21 @@ impl Run<'_, '_> {
                     }
                 }
             } else if !resumed {
-                let shared: Paths = graph
-                    .units
-                    .iter()
-                    .filter(|u| u.path[0] == package.name)
-                    .flat_map(|u| &u.dependencies)
-                    .map(|&i| &graph.units[i].path)
-                    .filter(|p| p[0] == package.name)
-                    .cloned()
-                    .collect();
-                if !shared.is_empty() && shared != paths {
-                    let incremental = hash(&(self.family(), &shared));
-                    self.dependencies(&[root], shared, &mut boundary, incremental, force)?;
+                if !force && self.store_units {
+                    self.check_branches(root, &paths, false, &mut boundary)?;
+                } else {
+                    let shared: Paths = graph
+                        .units
+                        .iter()
+                        .filter(|unit| unit.path[0] == package.name)
+                        .flat_map(|unit| &unit.dependencies)
+                        .map(|&index| &graph.units[index].path)
+                        .filter(|path| path[0] == package.name)
+                        .cloned()
+                        .collect();
+                    if !shared.is_empty() && shared != paths {
+                        self.check(root, &shared)?;
+                    }
                 }
             }
             self.check(root, &paths)?;
@@ -392,32 +409,6 @@ impl Run<'_, '_> {
             })
             .collect();
         collect_analysis(self.checker.analysis(), graph, &mut results);
-        for result in results.values_mut() {
-            Arc::make_mut(&mut result.declarations).sort_by(|a, b| {
-                (
-                    a.location.range.start,
-                    a.location.range.end,
-                    &a.id,
-                    &a.kind,
-                    &a.ty,
-                )
-                    .cmp(&(
-                        b.location.range.start,
-                        b.location.range.end,
-                        &b.id,
-                        &b.kind,
-                        &b.ty,
-                    ))
-            });
-            Arc::make_mut(&mut result.declarations).dedup();
-            Arc::make_mut(&mut result.references).sort_by(|a, b| {
-                (a.location.range.start, a.location.range.end, &a.target).cmp(&(
-                    b.location.range.start,
-                    b.location.range.end,
-                    &b.target,
-                ))
-            });
-        }
         results
     }
     fn dependencies(
@@ -502,7 +493,67 @@ fn write(
     })
 }
 
+#[path = "packages/branches.rs"]
+mod branches;
+
 impl Database {
+    pub(super) fn standalone_units(
+        &mut self,
+        snapshot: &SourceSnapshot,
+        options: &CheckOptions,
+        graph: &ModuleGraph<'_>,
+        requested: &BTreeSet<usize>,
+        progress: &mut crate::progress::Reporter,
+    ) -> Option<Arc<SemanticResult>> {
+        let headers: Vec<_> = graph
+            .units
+            .iter()
+            .map(|u| {
+                (
+                    &u.path,
+                    &u.module.parameters,
+                    u.module.span,
+                    &u.module.source,
+                    &u.module.header_source,
+                )
+            })
+            .collect();
+        let namespace = hash(&(b"standalone", snapshot.entry()));
+        let mut run = Run {
+            db: self,
+            checker: Default::default(),
+            catalog: Default::default(),
+            verified: Default::default(),
+            snapshot,
+            progress,
+            inputs: Inputs {
+                graph,
+                namespace,
+                context: hash(&(
+                    env!("REF_SEMA_REVISION"),
+                    &options.configuration,
+                    namespace,
+                    headers,
+                )),
+            },
+            store_units: true,
+            checkpoint_interval: None,
+        };
+        let paths: Paths = requested
+            .iter()
+            .map(|&i| graph.units[i].path.clone())
+            .collect();
+        let root = graph.roots.first()?;
+        let mut boundary = run.checker.artifact_boundary();
+        run.check_branches(root, &paths, true, &mut boundary).ok()?;
+        let modules = run.results(requested.iter().copied());
+        run.db.stats.session = run.checker.session_statistics();
+        Some(Arc::new(SemanticResult {
+            modules: modules.into_values().collect(),
+            diagnostics: Vec::new(),
+        }))
+    }
+
     pub(super) fn check_units(
         &mut self,
         snapshot: &SourceSnapshot,

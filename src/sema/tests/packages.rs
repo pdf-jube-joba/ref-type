@@ -533,7 +533,7 @@ fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
         assert_eq!(result, clean(&edited), "{name}");
         assert_eq!(
             resumed.stats().checked_modules,
-            2,
+            1,
             "{name}: {:?}",
             resumed.stats()
         );
@@ -876,4 +876,39 @@ fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
     assert_eq!(checked.module(&source, &path), expected);
     assert_eq!(checked.stats().environment_hits, 0);
     assert_eq!(checked.stats().checked_steps, seed.stats().checked_steps);
+}
+
+#[test]
+fn swapping_inherited_math_macro_precedence_invalidates_the_external_child() {
+    let cache = Cache::new();
+    let parent = "/virtual/app/src/Priority.ref";
+    let first = r"\math-macro earlier($left, \+, $right) := keep_a $left $right;";
+    let second = r"\math-macro later($left, \+, $right) := keep_b $left $right;";
+    let source = |x, y| {
+        format!(
+            r"\definition keep_a: A -> A -> A := \fun (left: A) => \fun (right: A) => left;
+          \definition keep_b: A -> A -> B := \fun (left: A) => \fun (right: A) => b;
+          {x}
+          {y}
+          \module Child;"
+        )
+    };
+    let snapshot = project("app")
+        .with_file(
+            "/virtual/app/src/root.ref",
+            r"\module Priority(A: \Set(0), B: \Set(0), a: A, b: B);",
+        )
+        .with_file(parent, source(first, second))
+        .with_file(
+            "/virtual/app/src/Priority/Child.ref",
+            r"\definition selected: A := \(a + a \);",
+        );
+    let child = ["app".into(), "Priority".into(), "Child".into()];
+    let seed = Database::with_cache(&cache.0).module(&snapshot, &child);
+    assert!(seed.is_success(), "{seed:?}");
+    let edited = snapshot.with_file(parent, source(second, first));
+    let warm = Database::with_cache(&cache.0).module(&edited, &child);
+    let cold = Database::new().module(&edited, &child);
+    assert!(!cold.is_success(), "{cold:?}");
+    assert_eq!(warm, cold);
 }

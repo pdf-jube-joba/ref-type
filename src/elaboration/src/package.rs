@@ -84,6 +84,12 @@ fn serialize_workspace<S: serde::Serializer>(
 }
 
 impl PackageChecker {
+    pub fn reserve_roots(&mut self, roots: &[Module]) {
+        for root in roots {
+            self.resolution.reserve_root(root);
+        }
+    }
+
     pub fn deferred_paths(&self) -> impl Iterator<Item = &[String]> {
         self.resolution.deferred_paths()
     }

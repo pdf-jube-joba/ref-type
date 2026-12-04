@@ -146,7 +146,13 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     let fixture = Fixture::new();
     let snapshot = SourceSnapshot::read(fixture.diamond()).unwrap();
     let cache = fixture.0.join("cache");
-    let expected = Database::with_cache(&cache).check(&snapshot);
+    let mut seed = Database::with_cache(&cache);
+    let expected = seed.check(&snapshot);
+    let cold_steps = seed.stats().checked_steps;
+    let intra_build_imports = seed.stats().package_hits;
+    let cold_hits = seed.stats().environment_hits;
+    assert!(cold_steps > 0);
+    drop(seed);
     let packages = records(&cache);
     assert_eq!(packages.len(), 4);
     let store = ArtifactStore::new(cache.join("typed-units-v1"));
@@ -157,8 +163,19 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     }
     let mut warm = Database::with_cache(&cache);
     assert_eq!(warm.check(&snapshot), expected);
-    assert!(warm.stats().checked_steps > 0);
+    assert_eq!(warm.stats().package_hits, intra_build_imports);
+    assert_eq!(warm.stats().checked_steps, 0);
+    assert!(warm.cache_store_stats().environment_read_bytes > 0);
     assert_eq!(warm.stats().package_writes, 4);
+    drop(warm);
+    for object in files(&cache.join("typed-units-v1/objects")) {
+        fs::remove_file(object).unwrap();
+    }
+    let mut missing = Database::with_cache(&cache);
+    assert_eq!(missing.check(&snapshot), expected);
+    assert_eq!(missing.stats().checked_steps, cold_steps);
+    assert_eq!(missing.stats().environment_hits, cold_hits);
+    assert_eq!(missing.stats().package_writes, 4);
 }
 
 #[test]
