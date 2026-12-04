@@ -77,7 +77,7 @@ The report's `source_steps` counts completed source-checking steps, `duplicate_s
 Index size, resident page size, and spill volume in `checking.session.graph` are recorded separately from OS RSS and virtual memory.
 
 The [CLI integration tests](cli/tests/implementation.rs) cover cache publication failures and checkpoint recovery.
-The [typed-unit measurements](../benchmarks/cache/typed_units/design.md) cover cold build cost, warm dependency reuse and measured limits.
+On a 4,096-declaration A/B workload, typed reuse reduced median edited verification time from 9.375 s to 2.698 s. The initial seed increased from 11.138 s to 12.008 s. A small std list-proof edit restored 21 modules but finished sooner in only four of five pairs. First builds and edits with little fresh work can spend more time constructing or importing artifacts than checking source. [Workloads and measurements](https://github.com/pdf-jube-joba/ref-type/blob/v0.1.4/benchmarks/cache/typed_units/design.md)
 
 To check a saved version while continuing to edit, explicitly use a snapshot.
 Saved file identities and contents fix the check without copying sources to another directory, allowing unchanged dependency caches to be reused.
