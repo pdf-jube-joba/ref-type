@@ -1,7 +1,7 @@
 //! Elaborate module parameters, imports, and declaration order.
 use super::*;
 
-fn declaration_profile_label(item: &ModuleItem) -> String {
+pub(super) fn declaration_profile_label(item: &ModuleItem) -> String {
     match item {
         ModuleItem::Definition { name, .. } => format!("definition {}", name.as_str()),
         ModuleItem::Inductive { type_name, .. } => {

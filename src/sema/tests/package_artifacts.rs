@@ -73,7 +73,8 @@ fn files(root: &Path) -> Vec<PathBuf> {
     result
 }
 fn records(directory: &Path) -> BTreeMap<String, StoreManifest> {
-    let store = ArtifactStore::new(directory);
+    let directory = directory.join("typed-units-v1");
+    let store = ArtifactStore::new(&directory);
     let mut records: BTreeMap<String, StoreManifest> = BTreeMap::new();
     for path in files(&directory.join("artifacts")) {
         let Some(stem) = path
@@ -96,7 +97,8 @@ fn records(directory: &Path) -> BTreeMap<String, StoreManifest> {
         else {
             continue;
         };
-        if manifest.results.is_empty() || manifest.coverage.iter().any(|p| p.first() != Some(&name))
+        if manifest.key != manifest.input
+            || manifest.coverage.iter().any(|p| p.first() != Some(&name))
         {
             continue;
         }
@@ -121,7 +123,7 @@ fn independent_result(snapshot: &SourceSnapshot) -> std::sync::Arc<sema::Semanti
 }
 
 #[test]
-fn diamond_warm_results_read_no_environment_bytes() {
+fn diamond_warm_builds_import_checked_environments() {
     let fixture = Fixture::new();
     let entry = fixture.diamond();
     let cache = fixture.0.join("cache");
@@ -132,100 +134,48 @@ fn diamond_warm_results_read_no_environment_bytes() {
     let mut warm = Database::with_cache(&cache);
     assert_eq!(warm.check(&snapshot), expected);
     assert_eq!(warm.stats().checked_modules, 0);
-    assert_eq!(warm.cache_store_stats().environment_read_bytes, 0);
-    assert_eq!(warm.cache_store_stats().environment_imports, 0);
-    assert!(warm.cache_store_stats().result_read_bytes > 0);
+    assert!(warm.cache_store_stats().environment_read_bytes > 0);
+    assert!(warm.stats().environment_hits >= 4);
+    assert_eq!(warm.cache_store_stats().result_read_bytes, 0);
     let manifests = records(&cache);
     assert_eq!(manifests.len(), 4);
 }
 
 #[test]
-fn individual_and_partial_results_complete_warm_queries_without_environment_imports() {
-    for preserve_partial in [false, true] {
-        let fixture = Fixture::new();
-        let entry = fixture.diamond();
-        let cache = fixture.0.join("cache");
-        let snapshot = SourceSnapshot::read(&entry).unwrap();
-        let expected = Database::with_cache(&cache).check(&snapshot);
-        assert!(expected.is_success(), "{expected:?}");
-        let original = records(&cache)["app"].clone();
-        assert!(original.coverage.len() >= 2);
-        let manifest_path = |key: &[u8; 32]| {
-            let key = key
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            cache
-                .join("artifacts")
-                .join(&key[..2])
-                .join(format!("{key}.manifest"))
-        };
-        fs::remove_file(manifest_path(&original.key)).unwrap();
-        if preserve_partial {
-            // One range exists only in a package result object, while the rest
-            // exists only under individual module keys published by a worker.
-            let mut partial = original.clone();
-            partial.key = [171; 32];
-            partial.coverage.truncate(1);
-            partial
-                .results
-                .retain(|(path, _)| partial.coverage.contains(path));
-            partial.resolver = None;
-            partial.environment = None;
-            let store = ArtifactStore::new(&cache);
-            let mut removed = 0;
-            for path in files(&cache.join("artifacts")) {
-                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                    continue;
-                };
-                if stem.len() != 64 {
-                    continue;
-                }
-                let mut key = [0; 32];
-                for (index, byte) in key.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&stem[index * 2..index * 2 + 2], 16).unwrap();
-                }
-                let manifest = store.read_manifest(&key).unwrap();
-                if manifest.resolver.is_none()
-                    && manifest.environment.is_none()
-                    && manifest.coverage == partial.coverage
-                {
-                    fs::remove_file(path).unwrap();
-                    removed += 1;
-                }
-            }
-            assert!(removed > 0, "individual module result fixture missing");
-            store.publish(&partial).unwrap();
-        }
-        let mut warm = Database::with_cache(&cache);
-        // Select the entry subtree to exercise individual and partial records
-        // independently of the complete-snapshot result.
-        assert_eq!(
-            warm.module_with_options(&snapshot, &["app".into()], &Default::default()),
-            expected
-        );
-        assert_eq!(warm.stats().checked_modules, 0);
-        assert_eq!(warm.cache_store_stats().environment_read_bytes, 0);
-        assert_eq!(warm.cache_store_stats().environment_imports, 0);
-        assert!(warm.cache_store_stats().result_read_bytes > 0);
-        assert!(warm.memory_cache_stats().module_results > 0);
-
-        let mut forced = Database::with_cache(&cache);
-        assert_eq!(
-            forced.check_with_options(
-                &snapshot,
-                &sema::CheckOptions {
-                    force_local: true,
-                    ..Default::default()
-                }
-            ),
-            expected
-        );
-        assert!(
-            forced.stats().checked_modules > 0,
-            "forcing the entry package must bypass individual result reuse"
-        );
+fn manifest_without_typed_objects_cannot_skip_checking() {
+    let fixture = Fixture::new();
+    let snapshot = SourceSnapshot::read(fixture.diamond()).unwrap();
+    let cache = fixture.0.join("cache");
+    let mut seed = Database::with_cache(&cache);
+    let expected = seed.check(&snapshot);
+    let cold_steps = seed.stats().checked_steps;
+    let intra_build_imports = seed.stats().package_hits;
+    let cold_hits = seed.stats().environment_hits;
+    assert!(cold_steps > 0);
+    drop(seed);
+    let packages = records(&cache);
+    assert_eq!(packages.len(), 4);
+    let store = ArtifactStore::new(cache.join("typed-units-v1"));
+    for mut manifest in packages.into_values() {
+        manifest.environment = None;
+        manifest.resolver = None;
+        store.publish(&manifest).unwrap();
     }
+    let mut warm = Database::with_cache(&cache);
+    assert_eq!(warm.check(&snapshot), expected);
+    assert_eq!(warm.stats().package_hits, intra_build_imports);
+    assert_eq!(warm.stats().checked_steps, 0);
+    assert!(warm.cache_store_stats().environment_read_bytes > 0);
+    assert_eq!(warm.stats().package_writes, 4);
+    drop(warm);
+    for object in files(&cache.join("typed-units-v1/objects")) {
+        fs::remove_file(object).unwrap();
+    }
+    let mut missing = Database::with_cache(&cache);
+    assert_eq!(missing.check(&snapshot), expected);
+    assert_eq!(missing.stats().checked_steps, cold_steps);
+    assert_eq!(missing.stats().environment_hits, cold_hits);
+    assert_eq!(missing.stats().package_writes, 4);
 }
 
 #[test]
@@ -269,14 +219,12 @@ fn transitive_dependency_changes_invalidate_its_consumers() {
     let result = changed.check(&snapshot);
     assert!(result.is_success(), "{result:?}");
     assert_eq!(result, independent_result(&snapshot));
-    assert_eq!(changed.stats().package_hits, 0);
-    for old in original.values() {
-        let current = ArtifactStore::new(&cache)
-            .list_matching(&old.input)
-            .unwrap();
-        assert!(current.iter().any(|manifest| manifest.key == old.key));
+    assert_eq!(changed.stats().package_writes, 4);
+    let current = records(&cache);
+    for (name, old) in original {
+        assert_eq!(current[&name].key, old.key);
+        assert_ne!(current[&name].validity, old.validity);
     }
-    assert!(files(&cache.join("artifacts")).len() >= 8);
 }
 
 #[test]
@@ -328,11 +276,12 @@ fn independently_built_processes_publish_identical_results() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let objects = files(&cache.join("objects"))
+        let objects = files(&cache.join("typed-units-v1/objects"))
             .into_iter()
             .filter_map(|path| {
                 let bytes = fs::read(&path).unwrap();
-                (bytes.get(8) == Some(&1)).then(|| (path.file_name().unwrap().to_owned(), bytes))
+                matches!(bytes.get(8), Some(2 | 3))
+                    .then(|| (path.file_name().unwrap().to_owned(), bytes))
             })
             .collect::<BTreeMap<_, _>>();
         assert!(!objects.is_empty());

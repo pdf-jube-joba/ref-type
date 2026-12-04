@@ -20,6 +20,7 @@ use std::{
 pub const DEFAULT_CACHE_BUDGET: u64 = u64::MAX;
 const MAX_OBJECT: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+#[cfg(test)]
 const CHECKPOINT_SWEEP_BYTES: u64 = 64 * 1024 * 1024;
 // A lease spans many manifests. Compact fingerprints avoid JSON byte arrays,
 // and the same bound applies to publication, worker recovery and collection.
@@ -47,8 +48,10 @@ pub struct ObjectRef {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreManifest {
     pub key: Fingerprint,
+    pub validity: Fingerprint,
     pub input: Fingerprint,
     pub coverage: Vec<Vec<String>>,
+    pub edges: Vec<(Vec<String>, Vec<String>)>,
     pub dependencies: Vec<Fingerprint>,
     pub results: Vec<(Vec<String>, ObjectRef)>,
     pub resolver: Option<ObjectRef>,
@@ -633,6 +636,7 @@ impl ArtifactStore {
         Self::journal_object(staging.as_ref().unwrap(), digest)
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_checkpoint_write(&self) -> Result<(), CacheError> {
         {
             let _lock = self.lock()?;
@@ -738,97 +742,10 @@ impl ArtifactStore {
         Ok((object, bytes))
     }
 
-    pub(crate) fn batch_results(&self, results: &[crate::ModuleResult]) -> bool {
-        const MAX_BATCH_MODULES: usize = 16;
-        const MAX_BATCH_INPUT_BYTES: usize = 256 * 1024;
-        self.budget.load(Ordering::Relaxed) == DEFAULT_CACHE_BUDGET
-            && results.len() <= MAX_BATCH_MODULES
-            && results
-                .iter()
-                .try_fold(MAX_BATCH_INPUT_BYTES, |remaining, result| {
-                    remaining.checked_sub(postcard::experimental::serialized_size(result).ok()?)
-                })
-                .is_some()
-    }
-
-    pub(crate) fn publish_results<'a>(
-        &self,
-        package: &mut StoreManifest,
-        modules: impl Iterator<Item = (Fingerprint, &'a crate::ModuleResult)>,
-    ) -> Result<(), CacheError> {
-        self.failure(
-            (|| {
-                let mut objects = BTreeMap::new();
-                let mut records = Vec::new();
-                for (key, result) in modules {
-                    let (object, bytes) =
-                        self.encode_object(ObjectKind::Result, &serialize(result)?)?;
-                    let record = if result.status == crate::ModuleStatus::Verified {
-                        let module = crate::cache::module_manifest(key, result, object.clone());
-                        Some(Self::encode_manifest(&module)?)
-                    } else {
-                        None
-                    };
-                    records.push((object.digest, record));
-                    package.results.push((result.path.clone(), object.clone()));
-                    objects.entry(object.digest).or_insert(bytes);
-                }
-                let package_record = Self::encode_manifest(package);
-                let module_records = records.iter().filter_map(|(_, record)| record.as_ref());
-                let object_references = module_records.clone().count() + package.results.len();
-                let mut charge = module_records
-                    .chain(package_record.as_ref().ok())
-                    .fold(0u64, |total, (_, bytes)| {
-                        total.saturating_add(bytes.len() as u64)
-                    });
-                let _lock = self.lock()?;
-                let mut writes = BTreeMap::new();
-                for (digest, bytes) in objects {
-                    self.pin_written_object(&digest)?;
-                    let path = self.object_path(&digest);
-                    if !read_bounded(&path, MAX_OBJECT + HEADER as u64)
-                        .is_ok_and(|existing| fingerprint(&existing) == digest)
-                    {
-                        charge = charge.saturating_add(bytes.len() as u64);
-                        writes.insert(digest, (path, bytes));
-                    }
-                }
-                self.reserve_usage(charge)?;
-                let new_objects = writes.len();
-                let mut first_error = None;
-                for (digest, record) in records {
-                    let saved = (|| {
-                        if let Some((path, bytes)) = writes.get(&digest) {
-                            self.atomic_write(path, bytes)?;
-                            self.stats.lock().unwrap().result_write_bytes += bytes.len() as u64;
-                            writes.remove(&digest);
-                        }
-                        if let Some((manifest, bytes)) = record {
-                            self.validate_objects(&manifest)?;
-                            self.install_manifest(&manifest, Artifact, &bytes)?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = saved {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
-                self.stats.lock().unwrap().shared_objects +=
-                    (object_references - new_objects) as u64;
-                let (manifest, bytes) = package_record?;
-                self.validate_objects(&manifest)?;
-                self.install_manifest(&manifest, Artifact, &bytes)
-            })(),
-            true,
-        )
-    }
-
     pub fn write_object(&self, kind: ObjectKind, payload: &[u8]) -> Result<ObjectRef, CacheError> {
         self.store_object(kind, payload, false)
     }
+    #[cfg(test)]
     pub(crate) fn write_checkpoint_object(
         &self,
         kind: ObjectKind,
@@ -885,6 +802,7 @@ impl ArtifactStore {
 
     /// Pin a result batch in one atomic lease update. Decode each object before
     /// reading the next, so batching does not retain all uncompressed buffers.
+    #[cfg(test)]
     pub(crate) fn read_values<T: DeserializeOwned>(
         &self,
         objects: &[&ObjectRef],
@@ -1715,102 +1633,6 @@ mod tests {
         }
         assert_eq!(records.len(), protected.len() + 3);
         assert!(protected.iter().all(|key| records.contains_key(key)));
-    }
-
-    #[test]
-    fn result_batch_reserves_objects_and_records_before_partial_publication() {
-        let directory = Directory::new();
-        let store = directory.store();
-        let initial = 8_u64;
-        fs::write(store.root.join("usage"), initial.to_le_bytes()).unwrap();
-        let result = crate::ModuleResult {
-            path: vec!["Test".into()],
-            status: crate::ModuleStatus::Verified,
-            ..Default::default()
-        };
-        let mut package = StoreManifest {
-            key: fingerprint(b"package"),
-            input: fingerprint(b"source"),
-            coverage: vec![result.path.clone()],
-            ..Default::default()
-        };
-        let module_key = fingerprint(b"module");
-        let blocked = store.manifest_path(&package.key, Artifact);
-        fs::create_dir_all(&blocked).unwrap();
-        let publish = |package: &mut StoreManifest| {
-            store.publish_results(package, std::iter::once((module_key, &result)))
-        };
-        assert!(publish(&mut package).is_err());
-        let module = store.read_manifest(&module_key).unwrap();
-        let object = &module.results[0].1;
-        let records = [module.clone(), package.clone()]
-            .iter()
-            .map(|record| ArtifactStore::encode_manifest(record).unwrap().1.len() as u64)
-            .sum::<u64>();
-        let reserved = initial + records + object.stored_bytes;
-        assert_eq!(store.stats().retained_bytes, reserved);
-        assert_eq!(
-            store.read_object(object).unwrap(),
-            serialize(&result).unwrap()
-        );
-        assert!(store.read_manifest(&package.key).is_err());
-        fs::remove_dir(&blocked).unwrap();
-        package.results.clear();
-        publish(&mut package).unwrap();
-        assert_eq!(store.stats().retained_bytes, reserved + records);
-        assert_eq!(store.stats().result_write_bytes, object.stored_bytes);
-        assert_eq!(store.read_manifest(&package.key).unwrap(), package);
-        drop(store);
-        assert_eq!(directory.store().stats().retained_bytes, reserved + records);
-    }
-
-    #[test]
-    fn failed_result_publications_leave_independent_modules_reusable() {
-        for oversized in [false, true] {
-            let directory = Directory::new();
-            let store = directory.store();
-            let modules = ["First", "Middle", "Last"].map(|name| crate::ModuleResult {
-                path: vec![name.into()],
-                status: crate::ModuleStatus::Verified,
-                ..Default::default()
-            });
-            let keys = modules
-                .each_ref()
-                .map(|m| fingerprint(m.path[0].as_bytes()));
-            let key = fingerprint(b"package");
-            let mut package = StoreManifest {
-                key,
-                coverage: modules.iter().map(|m| m.path.clone()).collect(),
-                ..Default::default()
-            };
-            if oversized {
-                package
-                    .coverage
-                    .push(vec!["x".repeat(MAX_MANIFEST as usize)]);
-            } else {
-                let (object, _) = store
-                    .encode_object(ObjectKind::Result, &serialize(&modules[1]).unwrap())
-                    .unwrap();
-                fs::create_dir_all(store.object_path(&object.digest)).unwrap();
-            }
-            assert!(
-                store
-                    .publish_results(&mut package, keys.into_iter().zip(&modules))
-                    .is_err()
-            );
-            assert!(store.read_manifest(&key).is_err());
-            let root = store.directory().to_owned();
-            drop(store);
-            let disk = crate::cache::DiskCache::new(root);
-            for (index, module) in modules.iter().enumerate() {
-                let result = disk.read(&keys[index]);
-                if oversized || index != 1 {
-                    assert_eq!(result.unwrap().path, module.path);
-                } else {
-                    assert!(result.is_none());
-                }
-            }
-        }
     }
 
     #[test]

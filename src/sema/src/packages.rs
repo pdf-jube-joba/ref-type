@@ -1,452 +1,778 @@
-//! Independent package artifacts over the manifest dependency graph.
 use super::*;
-use crate::artifact_store::{self, ObjectKind, StoreManifest};
-use elaboration::{PackageChecker, PackageProgress};
-
-#[path = "packages/native.rs"]
-pub(crate) mod native;
+use crate::artifact_store::{ArtifactStore, ObjectKind, StoreManifest};
+use elaboration::{
+    ArtifactBoundary, ArtifactCatalog, PackageArtifact, PackageChecker, PackageProgress,
+};
+use serde::Serialize;
 
 #[derive(Clone)]
-pub(crate) struct MemoryPackage {
+pub(super) struct MemoryUnit {
     manifest: StoreManifest,
-    results: Vec<ModuleResult>,
-}
-struct PackageState<'a> {
-    module: &'a syntax::Module,
-    input: Fingerprint,
-    key: Fingerprint,
-    indices: BTreeSet<usize>,
-    results: Option<Vec<ModuleResult>>,
-    independent: BTreeMap<usize, ModuleResult>,
-    scoped: bool,
-    manifest: Option<StoreManifest>,
-    force: bool,
+    artifact: Arc<PackageArtifact>,
 }
 
-struct PackageRun<'a, 'g> {
-    database: &'a mut Database,
-    snapshot: &'a SourceSnapshot,
-    options: &'a CheckOptions,
-    graph: &'a ModuleGraph<'g>,
-    keys: &'a [Fingerprint],
-    progress: &'a mut crate::progress::Reporter,
-    native_active: Option<(PackageChecker, native::Metadata)>,
-    failed: Option<Arc<SemanticResult>>,
-    inputs: &'a [crate::package_inputs::PackageInput],
-    packages: &'a [project::package_loader::PackageInfo],
-    local_packages: &'a BTreeSet<String>,
+type Paths = BTreeSet<Vec<String>>;
+
+fn hash(value: &impl Serialize) -> Fingerprint {
+    fingerprint(&postcard::to_allocvec(value).expect("unit input serialization"))
 }
+
+struct Inputs<'a> {
+    graph: &'a ModuleGraph<'a>,
+    context: Fingerprint,
+    namespace: Fingerprint,
+}
+
+impl Inputs<'_> {
+    fn receipt(
+        &self,
+        key: Fingerprint,
+        coverage: &[Vec<String>],
+        edges: &[(Vec<String>, Vec<String>)],
+    ) -> Option<Fingerprint> {
+        let bodies = self.validity(key, coverage)?;
+        let mut inputs = Vec::with_capacity(edges.len());
+        for (source, target) in edges {
+            if coverage.binary_search(source).is_err() {
+                return None;
+            }
+            let index = *self.graph.indices.get(target)?;
+            inputs.push((source, target, self.graph.units[index].local_key));
+        }
+        Some(hash(&(bodies, inputs)))
+    }
+
+    fn validity(&self, owner: Fingerprint, coverage: &[Vec<String>]) -> Option<Fingerprint> {
+        let mut bodies = Vec::new();
+        for path in coverage {
+            let unit = &self.graph.units[*self.graph.indices.get(path)?];
+            bodies.push((path, unit.local_key));
+        }
+        Some(hash(&(self.context, owner, bodies)))
+    }
+}
+
+struct Run<'a, 'g> {
+    db: &'a mut Database,
+    inputs: Inputs<'g>,
+    snapshot: &'a SourceSnapshot,
+    progress: &'a mut crate::progress::Reporter,
+    store_units: bool,
+    checkpoint_interval: Option<std::time::Duration>,
+    checker: PackageChecker,
+    catalog: ArtifactCatalog,
+    verified: Paths,
+}
+
+impl Run<'_, '_> {
+    fn family(&self) -> Fingerprint {
+        hash(&(
+            b"checked-dependencies",
+            self.inputs.namespace,
+            self.inputs.context,
+        ))
+    }
+
+    fn check(
+        &mut self,
+        root: &syntax::Module,
+        paths: &Paths,
+    ) -> Result<(), elaboration::Diagnostic> {
+        self.progress.phase(ProgressPhase::Checking);
+        let graph = self.inputs.graph;
+        let mut steps = Vec::new();
+        let mut checked = BTreeSet::new();
+        let result = self
+            .checker
+            .check_reachable(root, paths, |event| match event {
+                PackageProgress::Prepared {
+                    paths,
+                    start,
+                    selected,
+                } => {
+                    steps = paths
+                        .iter()
+                        .map(|p| {
+                            (1..=p.len())
+                                .rev()
+                                .find_map(|n| graph.indices.get(&p[..n]).copied())
+                                .expect("source module")
+                        })
+                        .collect();
+                    self.progress
+                        .begin_batch(&steps, start, steps.len(), &selected);
+                }
+                PackageProgress::Step(elaboration::CheckStepProgress::Started(i)) => {
+                    self.progress.start_step(i)
+                }
+                PackageProgress::Step(elaboration::CheckStepProgress::Finished {
+                    position,
+                    elapsed,
+                    success,
+                }) => {
+                    checked.insert(steps[position]);
+                    self.db.stats.checked_steps += 1;
+                    self.progress.step(position, elapsed, success);
+                }
+                _ => {}
+            });
+        self.progress.finish_batch();
+        self.db.stats.checked_modules += checked.len();
+        if result.is_ok() {
+            self.progress.verified(&checked);
+            self.verified
+                .extend(checked.iter().map(|&i| graph.units[i].path.clone()));
+        }
+        result
+    }
+
+    fn read_unit(
+        &self,
+        owner: Fingerprint,
+        required: &Paths,
+        family: Fingerprint,
+        complete: bool,
+    ) -> Option<MemoryUnit> {
+        let matches = |manifest: &StoreManifest| {
+            manifest.input == family
+                && manifest.results.is_empty()
+                && manifest.graph.is_empty()
+                && manifest.checkpoint.is_none()
+                && required
+                    .iter()
+                    .all(|p| manifest.coverage.binary_search(p).is_ok())
+                && (!complete || manifest.coverage.len() == required.len())
+                && self
+                    .inputs
+                    .receipt(owner, &manifest.coverage, &manifest.edges)
+                    == Some(manifest.validity)
+        };
+        self.db
+            .units
+            .get(&owner)
+            .filter(|u| matches(&u.manifest))
+            .cloned()
+            .or_else(|| {
+                let store = self.db.disk.as_ref()?.store();
+                let manifest = store.read_manifest(&owner).ok()?;
+                if !matches(&manifest) {
+                    return None;
+                }
+                let artifact = Arc::new(PackageArtifact {
+                    resolver: store.read_object(manifest.resolver.as_ref()?).ok()?,
+                    environment: store.read_object(manifest.environment.as_ref()?).ok()?,
+                });
+                Some(MemoryUnit { manifest, artifact })
+            })
+    }
+
+    fn restore(
+        &mut self,
+        owner: Fingerprint,
+        required: &Paths,
+        complete: bool,
+        boundary: Option<&mut ArtifactBoundary>,
+    ) -> bool {
+        let family = if complete { owner } else { self.family() };
+        let saved = self.read_unit(owner, required, family, complete);
+        let Some(MemoryUnit { manifest, artifact }) = saved else {
+            return false;
+        };
+        if !artifact.matches_unit(self.inputs.namespace, manifest.validity) {
+            return false;
+        }
+        self.progress.phase(ProgressPhase::Restoring);
+        if let Err(error) = self.checker.import_verified_unit(
+            &artifact,
+            &mut self.catalog,
+            complete,
+            boundary,
+            |id| self.snapshot.source(&id.0).cloned(),
+            |p| {
+                Some(
+                    self.inputs.graph.units[*self.inputs.graph.indices.get(p)?]
+                        .module
+                        .clone(),
+                )
+            },
+        ) {
+            if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
+                eprintln!("unit import {:?}: {error}", manifest.coverage);
+            }
+            return false;
+        }
+        for path in &manifest.coverage {
+            self.progress
+                .reused(self.inputs.graph.indices[path], std::time::Duration::ZERO);
+        }
+        self.db.stats.restored_modules += manifest.coverage.len();
+        self.db.stats.reused_modules += manifest.coverage.len();
+        self.db.stats.environment_hits += 1;
+        if complete {
+            self.db.stats.package_hits += 1;
+        }
+        self.verified.extend(manifest.coverage);
+        true
+    }
+
+    fn edges(&self, coverage: &Paths) -> Vec<(Vec<String>, Vec<String>)> {
+        let mut edges = BTreeSet::new();
+        let graph = self.inputs.graph;
+        let source_path = |path: &[String]| {
+            (1..=path.len()).rev().find_map(|length| {
+                graph
+                    .indices
+                    .get(&path[..length])
+                    .map(|&i| &graph.units[i].path)
+            })
+        };
+        self.checker.visit_source_dependencies(|from, to| {
+            if let (Some(from), Some(to)) = (source_path(from), source_path(to))
+                && coverage.contains(from)
+                && from != to
+            {
+                edges.insert((from.clone(), to.clone()));
+            }
+        });
+        edges.into_iter().collect()
+    }
+
+    fn save(
+        &mut self,
+        owner: Fingerprint,
+        boundary: &ArtifactBoundary,
+        coverage: Paths,
+        complete: bool,
+    ) {
+        if !self.store_units {
+            return;
+        }
+        let edges = self.edges(&coverage);
+        let coverage: Vec<_> = coverage.into_iter().collect();
+        let Some(validity) = self.inputs.receipt(owner, &coverage, &edges) else {
+            return;
+        };
+        let family = if complete { owner } else { self.family() };
+        let result = self
+            .checker
+            .export_verified_unit(
+                self.inputs.namespace,
+                validity,
+                complete,
+                boundary,
+                &mut self.catalog,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|artifact| {
+                if let Some(disk) = &self.db.disk {
+                    write(
+                        disk.store(),
+                        owner,
+                        family,
+                        validity,
+                        coverage,
+                        edges,
+                        &artifact,
+                    )
+                    .map_err(|e| e.to_string())
+                } else {
+                    self.db.units.insert(
+                        owner,
+                        MemoryUnit {
+                            manifest: StoreManifest {
+                                key: owner,
+                                input: family,
+                                validity,
+                                coverage,
+                                edges,
+                                ..Default::default()
+                            },
+                            artifact: Arc::new(artifact),
+                        },
+                    );
+                    Ok(())
+                }
+            });
+        match result {
+            Ok(()) => {
+                self.db.stats.environment_writes += 1;
+                if complete {
+                    self.db.stats.package_writes += 1;
+                }
+            }
+            Err(error) => {
+                self.db.stats.cache_write_failures += 1;
+                self.progress.storage_failed(error.clone());
+                if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
+                    eprintln!("unit export: {error}");
+                }
+            }
+        }
+    }
+
+    fn build(
+        &mut self,
+        root: &syntax::Module,
+        package: &project::package_loader::PackageInfo,
+        force: bool,
+    ) -> Result<(), elaboration::Diagnostic> {
+        let graph = self.inputs.graph;
+        let paths: Paths = graph
+            .units
+            .iter()
+            .filter(|u| u.path[0] == root.name.0)
+            .map(|u| u.path.clone())
+            .collect();
+        let owner = hash(&(b"package", &package.instance));
+        self.inputs.namespace = owner;
+        if force || !self.restore(owner, &paths, true, None) {
+            let mut boundary = self.checker.artifact_boundary();
+            let key = hash(&(b"build-progress", owner));
+            let prior = self.verified.clone();
+            let resumed = !force
+                && self.db.disk.is_some()
+                && self.restore(key, &Paths::new(), false, Some(&mut boundary));
+            if resumed {
+                self.db.stats.checkpoint_hits += 1;
+            }
+            if let Some(interval) = self.checkpoint_interval.filter(|_| self.db.disk.is_some()) {
+                let mut last = std::time::Instant::now();
+                for path in graph
+                    .units
+                    .iter()
+                    .map(|u| &u.path)
+                    .filter(|p| paths.contains(*p))
+                {
+                    if self.verified.contains(path) {
+                        continue;
+                    }
+                    self.check(root, &Paths::from([path.clone()]))?;
+                    if last.elapsed() >= interval {
+                        let coverage = self.verified.difference(&prior).cloned().collect();
+                        let writes = self.db.stats.environment_writes;
+                        self.save(key, &boundary, coverage, false);
+                        if self.db.stats.environment_writes > writes {
+                            self.db.stats.checkpoint_writes += 1;
+                            self.progress.checkpoint_saved(
+                                self.checker.complete_prefix().expect("verified boundary"),
+                            );
+                        }
+                        last = std::time::Instant::now();
+                    }
+                }
+            } else if !resumed {
+                if !force && self.store_units {
+                    self.check_branches(root, &paths, false, &mut boundary)?;
+                } else {
+                    let shared: Paths = graph
+                        .units
+                        .iter()
+                        .filter(|unit| unit.path[0] == package.name)
+                        .flat_map(|unit| &unit.dependencies)
+                        .map(|&index| &graph.units[index].path)
+                        .filter(|path| path[0] == package.name)
+                        .cloned()
+                        .collect();
+                    if !shared.is_empty() && shared != paths {
+                        self.check(root, &shared)?;
+                    }
+                }
+            }
+            self.check(root, &paths)?;
+            self.save(owner, &boundary, paths.clone(), true);
+        }
+        Ok(())
+    }
+
+    fn results(&self, paths: impl Iterator<Item = usize>) -> BTreeMap<usize, ModuleResult> {
+        let graph = self.inputs.graph;
+        let mut results: BTreeMap<_, _> = paths
+            .map(|i| {
+                let unit = &graph.units[i];
+                (
+                    i,
+                    ModuleResult {
+                        path: unit.path.clone(),
+                        status: if self.verified.contains(&unit.path) {
+                            ModuleStatus::Verified
+                        } else {
+                            ModuleStatus::Incomplete
+                        },
+                        dependencies: unit
+                            .dependencies
+                            .iter()
+                            .map(|&d| graph.units[d].path.clone())
+                            .collect(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        collect_analysis(self.checker.analysis(), graph, &mut results);
+        results
+    }
+    fn dependencies(
+        &mut self,
+        roots: &[&syntax::Module],
+        selected: Paths,
+        base: &mut ArtifactBoundary,
+        owner: Fingerprint,
+        force: bool,
+    ) -> Result<(), elaboration::Diagnostic> {
+        if !force && self.restore(owner, &selected, false, Some(base)) {
+            return Ok(());
+        }
+        let prior = self.verified.clone();
+        if !force && !selected.is_empty() {
+            let family = self.family();
+            let mut candidates = match &self.db.disk {
+                Some(disk) => disk.store().list_matching(&family).unwrap_or_default(),
+                None => self
+                    .db
+                    .units
+                    .values()
+                    .filter(|u| u.manifest.input == family)
+                    .map(|u| u.manifest.clone())
+                    .collect(),
+            };
+            candidates.retain(|m| {
+                m.key != owner
+                    && !m.coverage.is_empty()
+                    && m.coverage.iter().all(|path| selected.contains(path))
+            });
+            candidates.sort_by_key(|m| std::cmp::Reverse(m.coverage.len()));
+            for candidate in candidates {
+                if self.restore(
+                    candidate.key,
+                    &candidate.coverage.into_iter().collect(),
+                    false,
+                    Some(base),
+                ) {
+                    break;
+                }
+            }
+        }
+        for root in roots {
+            let paths = selected
+                .iter()
+                .filter(|p| p[0] == root.name.0)
+                .cloned()
+                .collect();
+            self.check(root, &paths)?;
+        }
+        self.save(
+            owner,
+            base,
+            self.verified.difference(&prior).cloned().collect(),
+            false,
+        );
+        Ok(())
+    }
+}
+
+fn write(
+    store: &ArtifactStore,
+    owner: Fingerprint,
+    family: Fingerprint,
+    validity: Fingerprint,
+    coverage: Vec<Vec<String>>,
+    edges: Vec<(Vec<String>, Vec<String>)>,
+    artifact: &PackageArtifact,
+) -> Result<(), crate::error::CacheError> {
+    let resolver = store.write_object(ObjectKind::Resolver, &artifact.resolver)?;
+    let environment = store.write_object(ObjectKind::Environment, &artifact.environment)?;
+    store.publish(&StoreManifest {
+        key: owner,
+        input: family,
+        validity,
+        coverage,
+        edges,
+        resolver: Some(resolver),
+        environment: Some(environment),
+        ..Default::default()
+    })
+}
+
+#[path = "packages/branches.rs"]
+mod branches;
 
 impl Database {
-    pub(super) fn check_packages(
+    pub(super) fn standalone_units(
         &mut self,
         snapshot: &SourceSnapshot,
         options: &CheckOptions,
         graph: &ModuleGraph<'_>,
         requested: &BTreeSet<usize>,
-        packages: &[project::package_loader::PackageInfo],
-        local_packages: &BTreeSet<String>,
-        module_keys: &[Fingerprint],
         progress: &mut crate::progress::Reporter,
     ) -> Option<Arc<SemanticResult>> {
-        let _cost = timing::costs::Scope::enter("query.packages");
-        let modules: Vec<_> = graph
-            .roots
+        let headers: Vec<_> = graph
+            .units
             .iter()
-            .filter(|module| {
-                requested
-                    .iter()
-                    .any(|&i| graph.units[i].path.first() == Some(&module.name.0))
+            .map(|u| {
+                (
+                    &u.path,
+                    &u.module.parameters,
+                    u.module.span,
+                    &u.module.source,
+                    &u.module.header_source,
+                )
             })
             .collect();
-        let inputs = crate::package_inputs::inputs(snapshot, packages, &options.configuration);
-        let by_name: HashMap<_, _> = packages
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.as_str(), i))
-            .collect();
-        let mut module_keys = module_keys.to_vec();
-        let scoped = modules.last().map(|m| m.name.0.as_str()).filter(|name| {
-            packages.len() > 1
-                && local_packages.contains(*name)
-                && graph
-                    .units
-                    .iter()
-                    .enumerate()
-                    .all(|(i, unit)| unit.path[0] != *name || requested.contains(&i))
-        });
-        if let Some(name) = scoped {
-            let index = by_name[name];
-            crate::package_inputs::local_module_keys(
-                snapshot,
-                &packages[index],
-                &inputs[index],
-                graph,
-                &mut module_keys,
-            );
-        }
-        let module_keys = module_keys.as_slice();
-        let mut states = Vec::new();
-        for module in &modules {
-            let package = *by_name.get(module.name.0.as_str())?;
-            let input = inputs[package].key;
-            if let Some(disk) = &self.disk {
-                let instance = crate::cache::fingerprint(
-                    inputs[package].instance.0.as_os_str().as_encoded_bytes(),
-                );
-                if disk.store().observe_input(&instance, &input).is_err() {
-                    self.stats.cache_write_failures += 1;
-                }
-            }
-            let indices: BTreeSet<_> = requested
-                .iter()
-                .copied()
-                .filter(|&i| graph.units[i].path[0] == module.name.0)
-                .collect();
-            let coverage = indices
-                .iter()
-                .map(|&i| graph.units[i].path.clone())
-                .collect::<Vec<_>>();
-            let key = crate::package_inputs::artifact_key(&input, coverage.clone());
-            let force =
-                options.force || (options.force_local && local_packages.contains(&module.name.0));
-            let mut state = PackageState {
-                module,
-                input,
-                key,
-                indices,
-                results: None,
-                independent: BTreeMap::new(),
-                scoped: scoped == Some(module.name.0.as_str()),
-                manifest: None,
-                force,
-            };
-            if !force {
-                self.reuse_package_results(&mut state, &coverage, module_keys, graph);
-            }
-            if let Some(saved) = &state.results {
-                self.stats.package_hits += 1;
-                self.stats.reused_modules += saved.len();
-                for &i in &state.indices {
-                    progress.reused(i, std::time::Duration::ZERO);
-                }
-            }
-            states.push(state);
-        }
-        // The module checkpoint path handles edits within a single package,
-        // retaining its unaffected module results and checking-order prefixes.
-        if packages.len() == 1
-            && self
-                .session
-                .as_ref()
-                .is_none_or(|(_, metadata)| !metadata.matches_inputs(&inputs, packages))
-            && !options.force
-            && !options.force_local
-            && states.iter().any(|state| state.results.is_none())
-            && requested.iter().any(|&i| {
-                self.checked.get(&module_keys[i]).is_some()
-                    || self
-                        .disk
-                        .as_ref()
-                        .and_then(|disk| disk.read(&module_keys[i]))
-                        .is_some()
-            })
-        {
-            return None;
-        }
-        if let Some(state) = states.last_mut()
-            && state.scoped
-            && state.results.is_none()
-            && !state.force
-            && !options.collect_statistics
-        {
-            let hits: BTreeMap<_, _> = state
-                .indices
-                .iter()
-                .filter_map(|&index| {
-                    let result = self.checked.get(&module_keys[index])?;
-                    (result.path == graph.units[index].path
-                        && result.status == ModuleStatus::Verified)
-                        .then(|| (index, result.as_ref().clone()))
-                })
-                .collect();
-            let needed = graph.closure(
-                requested
-                    .iter()
-                    .copied()
-                    .filter(|index| !hits.contains_key(index)),
-            );
-            state.independent = hits
-                .into_iter()
-                .filter(|(index, _)| !needed.contains(index))
-                .collect();
-        }
-        progress.skip_cached();
-        let forced_paths: BTreeSet<_> = states
-            .iter()
-            .filter(|state| state.force)
-            .flat_map(|state| {
-                state
-                    .indices
-                    .iter()
-                    .map(|&index| graph.units[index].path.clone())
-            })
-            .collect();
-        let native_active = self
-            .session
-            .take()
-            .filter(|(_, metadata)| metadata.permits(&forced_paths));
-        let mut run = PackageRun {
-            database: self,
+        let namespace = hash(&(b"standalone", snapshot.entry()));
+        let mut run = Run {
+            db: self,
+            checker: Default::default(),
+            catalog: Default::default(),
+            verified: Default::default(),
             snapshot,
-            options,
-            graph,
-            keys: module_keys,
             progress,
-            native_active,
-            failed: None,
-            inputs: &inputs,
-            packages,
-            local_packages,
+            inputs: Inputs {
+                graph,
+                namespace,
+                context: hash(&(
+                    env!("REF_SEMA_REVISION"),
+                    &options.configuration,
+                    namespace,
+                    headers,
+                )),
+            },
+            store_units: true,
+            checkpoint_interval: None,
         };
-        let closures: Vec<_> = states
+        let paths: Paths = requested
             .iter()
-            .map(|state| graph.closure(state.indices.iter().copied()))
+            .map(|&i| graph.units[i].path.clone())
             .collect();
-        for index in 0..states.len() {
-            // A consumer can check its complete dependency selection in one
-            // environment. Keep separate requests for independently selected
-            // declarations which that consumer would leave unchecked.
-            if (index + 1..states.len()).any(|consumer| {
-                states[consumer].results.is_none()
-                    && states[index].indices.is_subset(&closures[consumer])
-            }) {
-                continue;
-            }
-            if states[index].results.is_none() && run.ensure_native(index, &mut states).is_none() {
-                if let Some(result) = run.failed.take() {
-                    return Some(result);
-                }
-                if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
-                    eprintln!(
-                        "package checking unavailable: {}",
-                        states[index].module.name.0
-                    );
-                }
-                return None;
-            }
-        }
-        run.database.session = run.native_active.take();
-        let mut results = BTreeMap::new();
-        for state in states {
-            for mut result in state.results? {
-                let index = *graph.indices.get(&result.path)?;
-                result.dependencies = graph.units[index]
-                    .dependencies
-                    .iter()
-                    .map(|&d| graph.units[d].path.clone())
-                    .collect();
-                results.insert(index, result);
-            }
-        }
-        self.stats.environment_bytes =
-            self.environments.bytes() + self.package_environments.bytes();
+        let root = graph.roots.first()?;
+        let mut boundary = run.checker.artifact_boundary();
+        run.check_branches(root, &paths, true, &mut boundary).ok()?;
+        let modules = run.results(requested.iter().copied());
+        run.db.stats.session = run.checker.session_statistics();
         Some(Arc::new(SemanticResult {
-            modules: results.into_values().collect(),
+            modules: modules.into_values().collect(),
             diagnostics: Vec::new(),
         }))
     }
 
-    fn reuse_package_results(
+    pub(super) fn check_units(
         &mut self,
-        state: &mut PackageState<'_>,
-        coverage: &[Vec<String>],
-        module_keys: &[Fingerprint],
+        snapshot: &SourceSnapshot,
+        options: &CheckOptions,
         graph: &ModuleGraph<'_>,
-    ) {
-        let memory = self.package_results.get(&state.key).or_else(|| {
-            self.package_results.values().find(|saved| {
-                saved.manifest.input == state.input
-                    && coverage
-                        .iter()
-                        .all(|path| saved.manifest.coverage.contains(path))
-            })
-        });
-        if let Some(memory) = memory {
-            state.results = Some(
-                memory
-                    .results
+        targets: &BTreeSet<usize>,
+        requested: &BTreeSet<usize>,
+        packages: &[project::package_loader::PackageInfo],
+        local: &BTreeSet<String>,
+        complete: bool,
+        progress: &mut crate::progress::Reporter,
+    ) -> Arc<SemanticResult> {
+        let schema = hash(&(
+            b"checked-closure-v1",
+            env!("REF_SEMA_REVISION"),
+            &options.configuration,
+        ));
+        let package_headers: BTreeMap<_, _> = packages
+            .iter()
+            .map(|package| {
+                let headers: Vec<_> = graph
+                    .units
                     .iter()
-                    .filter(|result| coverage.contains(&result.path))
-                    .cloned()
-                    .collect(),
-            );
-            state.key = memory.manifest.key;
-            state.manifest = Some(memory.manifest.clone());
-            return;
-        }
-
-        if let Some(results) = indices_for_results(&state.indices, module_keys, graph, self) {
-            state.results = Some(results);
-            if let Some(disk) = &self.disk {
-                let _ = disk.store().list_matching(&state.input);
-            }
-            return;
-        }
-
-        if let Some(disk) = &self.disk
-            && let Some(manifest) = disk
-                .store()
-                .read_manifest(&state.key)
-                .ok()
-                .filter(|manifest| manifest.input == state.input)
-            && let Some(saved) = read_results(disk, &manifest, coverage)
-        {
-            self.stats.disk_hits += saved.len();
-            state.results = Some(saved);
-            state.manifest = Some(manifest);
-            return;
-        }
-
-        let mut available = BTreeMap::new();
-        for saved in self
-            .package_results
-            .values()
-            .filter(|saved| saved.manifest.input == state.input)
-        {
-            available.extend(
-                saved
-                    .results
-                    .iter()
-                    .filter(|result| {
-                        result.status == ModuleStatus::Verified && coverage.contains(&result.path)
+                    .filter(|u| u.path[0] == package.name)
+                    .map(|u| {
+                        (
+                            &u.path,
+                            &u.module.parameters,
+                            u.module.span,
+                            &u.module.source,
+                            &u.module.header_source,
+                        )
                     })
-                    .map(|result| (result.path.clone(), result.clone())),
-            );
-        }
-        if let Some(disk) = &self.disk {
-            let candidates = disk.store().list_matching(&state.input).unwrap_or_default();
-            for manifest in &candidates {
-                if let Some(saved) = read_results(disk, manifest, coverage) {
-                    self.stats.disk_hits += saved.len();
-                    state.results = Some(saved);
-                    state.key = manifest.key;
-                    state.manifest = Some(manifest.clone());
-                    return;
-                }
-            }
-            for manifest in candidates {
-                let missing: Vec<_> = coverage
-                    .iter()
-                    .filter(|path| {
-                        manifest.coverage.contains(path) && !available.contains_key(*path)
-                    })
-                    .cloned()
                     .collect();
-                if let Some(saved) = read_results(disk, &manifest, &missing) {
-                    self.stats.disk_hits += saved.len();
-                    available.extend(
-                        saved
-                            .into_iter()
-                            .map(|result| (result.path.clone(), result)),
-                    );
+                (
+                    package.name.as_str(),
+                    hash(&(&package.instance, &package.manifest.text, headers)),
+                )
+            })
+            .collect();
+        let inputs = Inputs {
+            graph,
+            context: schema,
+            namespace: schema,
+        };
+        let mut run = Run {
+            inputs,
+            snapshot,
+            progress,
+            checkpoint_interval: options.checkpoint_interval,
+            store_units: self.disk.is_some()
+                || !(options.force || options.skip_environment_cache || options.collect_statistics),
+            checker: Default::default(),
+            catalog: Default::default(),
+            verified: Default::default(),
+            db: self,
+        };
+        let mut contexts = Vec::new();
+        let mut build_keys = Vec::new();
+        let mut closures: Vec<BTreeSet<usize>> = Vec::new();
+        for package in packages {
+            let dependencies: BTreeMap<_, _> = package
+                .named_dependencies
+                .iter()
+                .map(|(name, id)| (name, build_keys[id.0]))
+                .collect();
+            run.inputs.context =
+                hash(&(schema, package_headers[package.name.as_str()], dependencies));
+            contexts.push(run.inputs.context);
+            let paths: Vec<_> = graph
+                .indices
+                .keys()
+                .filter(|p| p[0] == package.name)
+                .cloned()
+                .collect();
+            build_keys.push(
+                run.inputs
+                    .validity(hash(&(b"package", &package.instance)), &paths)
+                    .unwrap(),
+            );
+            let mut closure = BTreeSet::from([package.id.0]);
+            for id in &package.dependencies {
+                closure.extend(&closures[id.0]);
+            }
+            closures.push(closure);
+        }
+        let mut earlier = BTreeMap::new();
+        let result = (|| {
+            if complete {
+                let mut active = BTreeSet::new();
+                for (index, closure) in closures.iter().enumerate() {
+                    if !requested.contains(&graph.indices[&vec![packages[index].name.clone()]]) {
+                        continue;
+                    }
+                    if !active.is_subset(closure) {
+                        earlier.extend(run.results(run.verified.iter().map(|p| graph.indices[p])));
+                        run.checker = PackageChecker::default();
+                        run.catalog = ArtifactCatalog::default();
+                        run.verified.clear();
+                        active.clear();
+                    }
+                    let missing: Vec<_> = closure.difference(&active).copied().collect();
+                    for i in missing {
+                        run.inputs.context = contexts[i];
+                        let package = &packages[i];
+                        let force = i == index
+                            && (options.force
+                                || options.collect_statistics
+                                || (options.force_local && local.contains(&package.name)));
+                        run.build(&graph.roots[i], package, force)?;
+                        active.insert(i);
+                    }
+                }
+            } else if !targets.is_empty() {
+                let selected_packages: BTreeSet<_> = targets
+                    .iter()
+                    .map(|&i| graph.units[i].path[0].as_str())
+                    .collect();
+                let domain: BTreeSet<usize> = packages
+                    .iter()
+                    .filter(|p| selected_packages.contains(p.name.as_str()))
+                    .flat_map(|p| closures[p.id.0].iter().copied())
+                    .collect();
+                let mut roots = Vec::new();
+                let mut imported = BTreeMap::new();
+                for &i in &domain {
+                    let root = &graph.roots[i];
+                    let all: Paths = graph
+                        .indices
+                        .keys()
+                        .filter(|p| p[0] == root.name.0)
+                        .cloned()
+                        .collect();
+                    if roots.is_empty()
+                        && !selected_packages.contains(packages[i].name.as_str())
+                        && !options.force
+                        && !options.collect_statistics
+                        && all.iter().any(|p| requested.contains(&graph.indices[p]))
+                    {
+                        run.inputs.context = contexts[i];
+                        run.inputs.namespace = hash(&(b"package", &packages[i].instance));
+                        if run.restore(run.inputs.namespace, &all, true, None) {
+                            run.verified.retain(|p| {
+                                p[0] != packages[i].name || requested.contains(&graph.indices[p])
+                            });
+                            imported.insert(&packages[i].name, build_keys[i]);
+                            continue;
+                        }
+                    }
+                    roots.push(root);
+                }
+                run.inputs.context = hash(&(
+                    schema,
+                    domain
+                        .iter()
+                        .map(|&i| package_headers[packages[i].name.as_str()])
+                        .collect::<Vec<_>>(),
+                    &imported,
+                ));
+                let shared: Paths = requested
+                    .difference(targets)
+                    .filter(|&&i| !run.verified.contains(&graph.units[i].path))
+                    .map(|&i| graph.units[i].path.clone())
+                    .collect();
+                let instances: Vec<_> = domain
+                    .iter()
+                    .filter(|&&i| !imported.contains_key(&packages[i].name))
+                    .map(|&i| &packages[i].instance)
+                    .collect();
+                run.inputs.namespace = match instances.as_slice() {
+                    [single] => hash(&(b"package", single)),
+                    _ => hash(&(b"projection", instances)),
+                };
+                let mut base = run.checker.artifact_boundary();
+                if roots.len() == 1 {
+                    let i = packages
+                        .iter()
+                        .position(|p| p.name == roots[0].name.0)
+                        .expect("root package");
+                    run.inputs.context = contexts[i];
+                }
+                let owner = hash(&(run.family(), &shared));
+                let force = options.force || options.collect_statistics || options.force_local;
+                run.dependencies(&roots, shared, &mut base, owner, force)?;
+                for root in roots {
+                    let paths: Paths = targets
+                        .iter()
+                        .filter(|&&i| graph.units[i].path[0] == root.name.0)
+                        .map(|&i| graph.units[i].path.clone())
+                        .collect();
+                    if !paths.is_empty() {
+                        run.check(root, &paths)?;
+                    }
                 }
             }
+            Ok::<_, elaboration::Diagnostic>(())
+        })();
+        let diagnostics = result.err().map(|e| diagnostic(&e)).into_iter().collect();
+        earlier.extend(
+            run.results(
+                requested
+                    .iter()
+                    .copied()
+                    .filter(|i| !earlier.contains_key(i))
+                    .chain(run.verified.iter().map(|p| graph.indices[p])),
+            ),
+        );
+        run.db.stats.session = run.checker.session_statistics();
+        run.progress
+            .session_statistics(run.db.stats.session.clone());
+        if let Some(disk) = &run.db.disk {
+            run.progress.storage_stats(disk.store().stats());
         }
-        // Workers can publish individual verified modules without a
-        // complete package manifest. Exhaust result-only reuse before
-        // importing any environment to continue checking this package.
-        state.results =
-            complete_module_results(&state.indices, module_keys, graph, self, available);
-    }
-}
-
-fn indices_for_results(
-    indices: &BTreeSet<usize>,
-    keys: &[Fingerprint],
-    graph: &ModuleGraph<'_>,
-    database: &Database,
-) -> Option<Vec<ModuleResult>> {
-    indices
-        .iter()
-        .map(|&index| {
-            database
-                .checked
-                .get(&keys[index])
-                .filter(|result| result.path == graph.units[index].path)
-                .map(|result| result.as_ref().clone())
+        if options.collect_statistics {
+            run.db.verification_statistics = run.checker.statistics().lines();
+        }
+        Arc::new(SemanticResult {
+            modules: earlier.into_values().collect(),
+            diagnostics,
         })
-        .collect::<Option<Vec<_>>>()
-        .filter(|results| {
-            results
-                .iter()
-                .all(|result| result.status == ModuleStatus::Verified)
-        })
-}
-
-fn complete_module_results(
-    indices: &BTreeSet<usize>,
-    keys: &[Fingerprint],
-    graph: &ModuleGraph<'_>,
-    database: &mut Database,
-    mut available: BTreeMap<Vec<String>, ModuleResult>,
-) -> Option<Vec<ModuleResult>> {
-    for &index in indices {
-        let path = &graph.units[index].path;
-        if available.contains_key(path) {
-            continue;
-        }
-        let valid =
-            |result: &ModuleResult| result.status == ModuleStatus::Verified && &result.path == path;
-        let result = database
-            .checked
-            .get(&keys[index])
-            .filter(|result| valid(result))
-            .map(|result| result.as_ref().clone())
-            .or_else(|| {
-                let result = database.disk.as_ref()?.read(&keys[index])?;
-                if !valid(&result) {
-                    return None;
-                }
-                database.stats.disk_hits += 1;
-                database
-                    .checked
-                    .insert(keys[index], Arc::new(result.clone()));
-                Some(result)
-            });
-        if let Some(result) = result {
-            available.insert(path.clone(), result);
-        }
     }
-    indices
-        .iter()
-        .map(|&index| available.remove(&graph.units[index].path))
-        .collect()
-}
-
-fn read_results(
-    disk: &crate::cache::DiskCache,
-    manifest: &StoreManifest,
-    coverage: &[Vec<String>],
-) -> Option<Vec<ModuleResult>> {
-    if !coverage.iter().all(|path| manifest.coverage.contains(path)) {
-        return None;
-    }
-    let requested: HashSet<_> = coverage.iter().collect();
-    let objects: Vec<_> = manifest
-        .results
-        .iter()
-        .filter(|(path, _)| requested.contains(path))
-        .map(|(_, object)| object)
-        .collect();
-    let results: Option<Vec<ModuleResult>> = disk.store().read_values(&objects).ok();
-    results.filter(|results| {
-        results.len() == coverage.len()
-            && results
-                .iter()
-                .all(|result| result.status == ModuleStatus::Verified)
-            && coverage
-                .iter()
-                .all(|path| results.iter().any(|result| &result.path == path))
-    })
 }

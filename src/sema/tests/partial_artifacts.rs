@@ -33,7 +33,7 @@ fn snapshot() -> SourceSnapshot {
     snapshot
 }
 #[test]
-fn overlapping_partial_results_combine_in_both_orders_and_feed_a_consumer() {
+fn overlapping_projections_verify_the_union_before_building_a_package() {
     for order in [["Left", "Right"], ["Right", "Left"]] {
         let cache = Cache::new();
         let snapshot = snapshot();
@@ -45,6 +45,7 @@ fn overlapping_partial_results_combine_in_both_orders_and_feed_a_consumer() {
                 &CheckOptions::default(),
             );
             assert!(result.is_success(), "{name}: {result:?}");
+            assert_eq!(database.stats().package_writes, 0);
             assert!(result.modules.iter().all(|module| module.path.len() == 1
                 || module.path[1] == name
                 || module.path[1] == "Common"));
@@ -53,8 +54,8 @@ fn overlapping_partial_results_combine_in_both_orders_and_feed_a_consumer() {
         let combined =
             union.module_with_options(&snapshot, &["base".into()], &CheckOptions::default());
         assert!(combined.is_success(), "{combined:?}");
-        assert_eq!(union.stats().checked_modules, 0, "{:?}", union.stats());
-        assert_eq!(union.cache_store_stats().environment_read_bytes, 0);
+        assert!(union.stats().checked_modules > 0);
+        assert_eq!(union.stats().package_writes, 1);
         let mut consumer = Database::with_cache(&cache.0);
         let result = consumer.check(&snapshot);
         assert!(result.is_success(), "{result:?}");
@@ -68,10 +69,10 @@ fn overlapping_partial_results_combine_in_both_orders_and_feed_a_consumer() {
                 }
             )
         );
-        assert!(
-            consumer.stats().reused_modules >= 4,
-            "{:?}",
-            consumer.stats()
-        );
+        assert_eq!(consumer.stats().package_hits, 1);
+        assert_eq!(consumer.stats().package_writes, 1);
+        let mut warm = Database::with_cache(&cache.0);
+        assert_eq!(warm.check(&snapshot), result);
+        assert_eq!(warm.stats().checked_modules, 0);
     }
 }

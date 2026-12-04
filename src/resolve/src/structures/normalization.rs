@@ -357,6 +357,7 @@ impl Resolver {
                 }
                 let mut import_name = Identifier(format!("<temporary:{}>", self.next_expression));
                 let mut checks = Vec::new();
+                self.current_site(3, "temporary");
                 self.next_expression += 1;
                 if let Err(e) =
                     self.resolve_import_in_scope(path, &mut import_name, &mut checks, locals)

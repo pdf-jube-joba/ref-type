@@ -165,11 +165,11 @@ impl Workspace {
         destination: &Path,
         budget: u64,
     ) -> anyhow::Result<sema::artifact_store::CacheStoreStats> {
-        let directory = self.path("cache");
+        let directory = self.path("cache").join("typed-units-v1");
         if !directory.exists() {
             return Ok(Default::default());
         }
-        let store = sema::artifact_store::ArtifactStore::new(destination);
+        let store = sema::artifact_store::ArtifactStore::new(destination.join("typed-units-v1"));
         store.set_budget(budget);
         store.publish_from(directory)?;
         Ok(store.stats())
@@ -561,7 +561,8 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
     } else {
         cache.clone()
     };
-    let session_store = sema::artifact_store::ArtifactStore::new(&worker_cache);
+    let session_store =
+        sema::artifact_store::ArtifactStore::new(worker_cache.join("typed-units-v1"));
     if let Some(budget) = args.cache_budget_mib {
         session_store.set_budget(budget.saturating_mul(1024 * 1024));
     }

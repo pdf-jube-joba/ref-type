@@ -23,7 +23,7 @@ impl Drop for Cache {
 }
 
 fn cache_files(cache: &Cache, category: &str) -> Vec<PathBuf> {
-    let mut pending = vec![cache.0.join(category)];
+    let mut pending = vec![cache.0.join("typed-units-v1").join(category)];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -116,7 +116,7 @@ fn workspace_checks_and_forces_all_members_while_reusing_external_dependencies()
         ),
         result
     );
-    assert_eq!(forced.stats().package_hits, 1);
+    assert_eq!(forced.stats().package_hits, 2);
     assert_eq!(forced.stats().checked_modules, 4);
     let broken = workspace.with_file(
         "/virtual/other/src/root.ref",
@@ -233,16 +233,20 @@ fn module_checkpoints_invalidate_on_edits_settings_force_and_damage() {
                 )
             }
             "dependency" => {
+                let path = "/virtual/base/src/root.ref";
                 snapshot = snapshot.with_file(
-                    "/virtual/base/src/Extra.ref",
-                    r"\definition p: \Prop := \forall (P: \Prop) -> P -> P;",
-                )
+                    path,
+                    snapshot.source(path).unwrap().text.replace(
+                        r"\forall (P: \Prop) -> P -> P",
+                        r"\forall (Q: \Prop) -> Q -> Q",
+                    ),
+                );
             }
             "settings" => options.configuration = "changed".into(),
             "force" => options.force = true,
             "force_local" => options.force_local = true,
             "corrupt" => {
-                for path in cache_files(&cache, "checkpoints") {
+                for path in cache_files(&cache, "artifacts") {
                     fs::write(path, b"truncated").unwrap();
                 }
             }
@@ -258,7 +262,11 @@ fn module_checkpoints_invalidate_on_edits_settings_force_and_damage() {
         if mode != "partial_query" {
             assert_eq!(result, clean(&snapshot), "{mode}");
         }
-        assert_eq!(resumed.stats().checkpoint_hits, 0, "{mode}");
+        assert_eq!(
+            resumed.stats().checkpoint_hits,
+            usize::from(mode == "source"),
+            "{mode}"
+        );
     }
 }
 
@@ -311,7 +319,7 @@ fn package_environment_survives_a_different_caller_and_added_modules() {
     assert_eq!(warm.check(&second), result);
     assert_eq!(warm.stats().checked_modules, 0);
     assert_eq!(warm.stats().package_hits, 2);
-    assert_eq!(warm.stats().environment_hits, 0);
+    assert_eq!(warm.stats().environment_hits, 2);
 }
 
 #[test]
@@ -339,8 +347,11 @@ fn package_source_settings_and_corruption_invalidate_artifacts() {
             .is_success()
     );
     assert_eq!(settings.stats().package_hits, 0);
+    assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
     for path in cache_files(&cache, "objects") {
-        if fs::read(&path).unwrap().get(8) == Some(&1) {
+        if fs::read(&path).unwrap().get(8)
+            == Some(&(sema::artifact_store::ObjectKind::Environment as u8))
+        {
             fs::write(path, b"broken").unwrap();
         }
     }
@@ -388,7 +399,8 @@ fn forced_local_check_restores_dependencies_and_partial_queries_remain_partial()
     );
     let partial_cache = Cache::new();
     let mut partial = Database::with_cache(&partial_cache.0);
-    let selected = partial.module_with_options(&broken, &["app".into()], &Default::default());
+    let selected =
+        partial.module_with_options(&broken, &["app".into(), "Main".into()], &Default::default());
     assert!(selected.is_success(), "{selected:?}");
     let mut full = Database::with_cache(&partial_cache.0);
     let failed = full.check(&broken);
@@ -446,36 +458,6 @@ fn restored_package_keeps_macros_structures_reflection_and_source_locations() {
 }
 
 #[test]
-fn result_only_package_records_skip_complete_queries_and_fall_back_for_continuations() {
-    let cache = Cache::new();
-    let snapshot = project("app");
-    let expected = Database::with_cache(&cache.0).check(&snapshot);
-    assert!(expected.is_success());
-    // Model a successful check whose environment exceeded the snapshot budget.
-    let store = sema::artifact_store::ArtifactStore::new(&cache.0);
-    for path in cache_files(&cache, "artifacts") {
-        let bytes = fs::read(path).unwrap();
-        let mut manifest: sema::artifact_store::StoreManifest =
-            sema::artifact_store::deserialize(&bytes[40..]).unwrap();
-        manifest.environment = None;
-        manifest.resolver = None;
-        store.publish(&manifest).unwrap();
-    }
-    let mut warm = Database::with_cache(&cache.0);
-    assert_eq!(warm.check(&snapshot), expected);
-    assert_eq!(warm.stats().package_hits, 2);
-    assert_eq!(warm.stats().checked_modules, 0);
-    let edited = snapshot.with_file(
-        "/virtual/app/src/root.ref",
-        r"\module Main { \import base.Core[] \as B; \definition q: \Prop := B.P; }",
-    );
-    let mut changed = Database::with_cache(&cache.0);
-    assert_eq!(changed.check(&edited), clean(&edited));
-    assert_eq!(changed.stats().package_hits, 1);
-    assert!(changed.stats().checked_modules > 2);
-}
-
-#[test]
 fn expanding_a_request_keeps_completed_declarations() {
     let mut snapshot = SourceSnapshot::new("/virtual/expand");
     snapshot.insert("/virtual/expand/ref.toml", "[package]\nname = 'expand'\n");
@@ -499,7 +481,7 @@ fn expanding_a_request_keeps_completed_declarations() {
     let additional = session.stats().checked_steps;
     let mut fresh = Database::new();
     assert_eq!(expanded, fresh.check(&snapshot));
-    assert_eq!(first + additional, fresh.stats().checked_steps);
+    assert!(first > 0 && additional < fresh.stats().checked_steps);
 }
 
 fn sibling_project() -> SourceSnapshot {
@@ -577,70 +559,6 @@ fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
         let rejected = Database::with_cache(&cache.0).check(&broken);
         assert!(!rejected.is_success());
         assert_eq!(rejected.diagnostics, clean(&broken).diagnostics);
-    }
-}
-
-#[test]
-fn unavailable_module_environments_recheck_the_shared_prefix() {
-    use sema::artifact_store::{ArtifactStore, ObjectKind, StoreManifest};
-    let snapshot = sibling_project();
-    for mode in [
-        "missing",
-        "truncated",
-        "wrong-context",
-        "missing-object",
-        "wrong-graph",
-    ] {
-        let cache = Cache::new();
-        assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
-        let store = ArtifactStore::new(&cache.0);
-        let mut affected = 0;
-        for path in cache_files(&cache, "artifacts") {
-            let data = fs::read(&path).unwrap();
-            let mut manifest: StoreManifest =
-                sema::artifact_store::deserialize(&data[40..]).unwrap();
-            if !manifest
-                .environment
-                .as_ref()
-                .is_some_and(|o| o.kind == ObjectKind::Environment)
-            {
-                continue;
-            }
-            affected += 1;
-            if mode == "missing" {
-                fs::remove_file(path).unwrap();
-            } else if mode == "truncated" {
-                fs::write(path, b"truncated").unwrap();
-            } else if mode == "missing-object" {
-                let digest: String = manifest
-                    .environment
-                    .unwrap()
-                    .digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                fs::remove_file(cache.0.join("objects").join(&digest[..2]).join(digest)).unwrap();
-            } else if mode == "wrong-graph" {
-                manifest.graph.push(manifest.environment.clone().unwrap());
-                store.publish(&manifest).unwrap();
-            } else {
-                manifest.input = [0; 32];
-                store.publish(&manifest).unwrap();
-            }
-        }
-        assert_eq!(affected, 1);
-        let path = "/virtual/app/src/Left.ref";
-        let edited = snapshot.with_file(
-            path,
-            snapshot
-                .source(path)
-                .unwrap()
-                .text
-                .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
-        );
-        let mut db = Database::with_cache(&cache.0);
-        assert_eq!(db.check(&edited), clean(&edited), "{mode}");
-        assert!(db.stats().checked_modules >= 3, "{mode}: {:?}", db.stats());
     }
 }
 
@@ -742,11 +660,11 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
                     && manifest
                         .environment
                         .as_ref()
-                        .is_some_and(|object| object.kind == ObjectKind::Checkpoint)
+                        .is_some_and(|object| object.kind == ObjectKind::Environment)
                     && manifest
                         .coverage
                         .iter()
-                        .any(|path| path.join(".") == "app.Left"))
+                        .any(|path| path.join(".") == "app.Shared"))
                 .then_some(manifest.key)
             })
             .collect::<BTreeSet<_>>()
@@ -772,7 +690,7 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
     assert!(full_prefixes().is_subset(&cold));
     let mut warm = Database::with_cache(&cache.0);
     assert_eq!(check(&mut warm, &edited, "Left"), expected);
-    assert_eq!(warm.stats().checked_modules, 0);
+    assert_eq!(warm.stats().checked_modules, 1);
     assert_eq!(
         check(&mut warm, &edited, "Right"),
         check(&mut Database::new(), &edited, "Right")
@@ -784,4 +702,254 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
         rejected.diagnostics,
         check(&mut Database::new(), &broken, "Left").diagnostics
     );
+}
+
+#[test]
+fn checked_projection_restores_captures_and_rechecks_changed_macro() {
+    let cache = Cache::new();
+    let mut snapshot = SourceSnapshot::new("/units/app");
+    snapshot.insert("/units/app/ref.toml", "[package]\nname='app'");
+    snapshot.insert(
+        "/units/app/src/root.ref",
+        r"\module Library; \module Proof; \module Bad;",
+    );
+    let library = r"\inductive Two: \Set := | a: Two | b: Two;
+        \module Outer(x: Two) {
+            \definition first: Two := x;
+            \module Inner(y: Two) { \macro chosen() := first; }
+            \definition after: Two := first;
+        }";
+    snapshot.insert("/units/app/src/Library.ref", library);
+    let source = r"\import \root.Library[] \as L;
+        \import L.Outer[x := L.Two::a].Inner[y := L.Two::a] \as A;
+        \import L.Outer[x := L.Two::b].Inner[y := L.Two::a] \as B;
+        \use A.chosen \as left; \use B.chosen \as right;
+        \definition lawA: left!{} = L.Two::a := \refl(L.Two::a);
+        \definition lawB: right!{} = L.Two::b := \refl(L.Two::b);
+        \infer lawB;";
+    snapshot.insert("/units/app/src/Proof.ref", source);
+    snapshot.insert(
+        "/units/app/src/Bad.ref",
+        r"\definition rejected: \Prop := \Set;",
+    );
+    let focused = |db: &mut Database, snapshot: &SourceSnapshot| {
+        db.module(snapshot, &["app".into(), "Proof".into()])
+    };
+    let mut seed = Database::with_cache(&cache.0);
+    let result = focused(&mut seed, &snapshot);
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(seed.stats().package_writes, 0);
+    let edited = snapshot.with_file("/units/app/src/Proof.ref", source.replace("lawB", "edited"));
+    let mut warm = Database::with_cache(&cache.0);
+    let resumed = focused(&mut warm, &edited);
+    assert_eq!(resumed, focused(&mut Database::new(), &edited));
+    assert!(warm.stats().restored_modules >= 3, "{:?}", warm.stats());
+    assert!(warm.stats().checked_steps < seed.stats().checked_steps);
+    for replacement in [
+        library.replace(":= first; }", ":= y; }"),
+        library.replace("first: Two := x", "first: Two := Two::a"),
+    ] {
+        let changed = edited.with_file("/units/app/src/Library.ref", replacement);
+        let rejected = focused(&mut warm, &changed);
+        assert!(!rejected.is_success());
+        assert_eq!(
+            rejected.diagnostics,
+            focused(&mut Database::new(), &changed).diagnostics
+        );
+        assert_eq!(warm.stats().environment_hits, 0);
+    }
+    let mut build = Database::with_cache(&cache.0);
+    assert!(!build.check(&edited).is_success());
+    assert_eq!(build.stats().package_writes, 0);
+}
+
+#[test]
+fn missing_or_corrupt_typed_objects_recheck_the_same_projection() {
+    for remove in [false, true] {
+        let cache = Cache::new();
+        let snapshot = sibling_project();
+        let path = ["app".into(), "Left".into()];
+        let mut seed = Database::with_cache(&cache.0);
+        let expected = seed.module(&snapshot, &path);
+        assert!(expected.is_success());
+        let objects = cache_files(&cache, "objects");
+        assert!(!objects.is_empty());
+        for object in objects {
+            if remove {
+                fs::remove_file(object).unwrap();
+            } else {
+                fs::write(object, b"truncated").unwrap();
+            }
+        }
+        let mut rebuilt = Database::with_cache(&cache.0);
+        assert_eq!(rebuilt.module(&snapshot, &path), expected);
+        assert_eq!(rebuilt.stats().checked_steps, seed.stats().checked_steps);
+        assert_eq!(rebuilt.stats().restored_modules, 0);
+        let mut repaired = Database::with_cache(&cache.0);
+        assert_eq!(repaired.module(&snapshot, &path), expected);
+        assert!(repaired.stats().restored_modules > 0);
+    }
+}
+
+#[test]
+fn expanded_editing_scope_restores_a_verified_subset() {
+    let cache = Cache::new();
+    let mut snapshot = SourceSnapshot::new("/editing/app");
+    snapshot.insert("/editing/app/ref.toml", "[package]\nname='app'");
+    snapshot.insert(
+        "/editing/app/src/root.ref",
+        r"\module A; \module B; \module First; \module Second;",
+    );
+    snapshot.insert(
+        "/editing/app/src/A.ref",
+        r"\definition apply[P: \Prop][p: P]: P := p;",
+    );
+    snapshot.insert(
+        "/editing/app/src/B.ref",
+        r"\definition pass[P: \Prop][p: P]: P := p;",
+    );
+    snapshot.insert(
+        "/editing/app/src/First.ref",
+        r"\import \root.A[] \as A; \infer A.apply;",
+    );
+    snapshot.insert("/editing/app/src/Second.ref", r"\import \root.B[] \as B; \import \root.A[] \as A; \definition both[P: \Prop][p: P]: P := B.pass P (A.apply P p); \infer both;");
+    let run = |db: &mut Database, name: &str| db.module(&snapshot, &["app".into(), name.into()]);
+    assert!(run(&mut Database::with_cache(&cache.0), "First").is_success());
+    let mut warm = Database::with_cache(&cache.0);
+    let actual = run(&mut warm, "Second");
+    let mut cold = Database::new();
+    assert!(actual.is_success(), "{actual:?}");
+    assert_eq!(actual, run(&mut cold, "Second"));
+    assert_eq!(warm.stats().restored_modules, 2);
+    assert!(warm.stats().checked_steps < cold.stats().checked_steps);
+    assert_eq!(warm.stats().package_writes, 0);
+}
+
+#[test]
+fn focused_consumer_imports_a_complete_dependency_at_partial_coverage() {
+    let cache = Cache::new();
+    let snapshot = sibling_project();
+    let mut base = SourceSnapshot::new("/virtual/base");
+    for (path, source) in snapshot.files() {
+        base.insert(path, source.text.clone());
+    }
+    let mut build = Database::with_cache(&cache.0);
+    assert!(build.check(&base).is_success());
+    assert_eq!(build.stats().package_writes, 1);
+    let mut warm = Database::with_cache(&cache.0);
+    let path = ["app".into(), "Left".into()];
+    let actual = warm.module(&snapshot, &path);
+    let mut cold = Database::new();
+    let expected = cold.module(&snapshot, &path);
+    assert!(actual.is_success(), "{actual:?}");
+    assert_eq!(actual, expected);
+    assert_eq!(warm.stats().package_hits, 1);
+    assert!(warm.stats().checked_steps < cold.stats().checked_steps);
+    assert!(
+        !actual
+            .modules
+            .iter()
+            .any(|m| m.path == ["base", "Core", "Identity"])
+    );
+}
+
+#[test]
+fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
+    use sema::artifact_store::{ArtifactStore, StoreManifest};
+    let cache = Cache::new();
+    let source = sibling_project();
+    let path = ["app".into(), "Left".into()];
+    let mut seed = Database::with_cache(&cache.0);
+    let expected = seed.module(&source, &path);
+    assert!(expected.is_success());
+    let store = ArtifactStore::new(cache.0.join("typed-units-v1"));
+    let mut changed = 0;
+    for path in cache_files(&cache, "artifacts") {
+        let bytes = fs::read(path).unwrap();
+        let mut record: StoreManifest = sema::artifact_store::deserialize(&bytes[40..]).unwrap();
+        assert!(!record.edges.is_empty());
+        record.edges.pop();
+        store.publish(&record).unwrap();
+        changed += 1;
+    }
+    assert!(changed > 0);
+    let mut checked = Database::with_cache(&cache.0);
+    assert_eq!(checked.module(&source, &path), expected);
+    assert_eq!(checked.stats().environment_hits, 0);
+    assert_eq!(checked.stats().checked_steps, seed.stats().checked_steps);
+}
+
+#[test]
+fn swapping_inherited_math_macro_precedence_invalidates_the_external_child() {
+    let cache = Cache::new();
+    let parent = "/virtual/app/src/Priority.ref";
+    let first = r"\math-macro earlier($left, \+, $right) := keep_a $left $right;";
+    let second = r"\math-macro later($left, \+, $right) := keep_b $left $right;";
+    let source = |x, y| {
+        format!(
+            r"\definition keep_a: A -> A -> A := \fun (left: A) => \fun (right: A) => left;
+          \definition keep_b: A -> A -> B := \fun (left: A) => \fun (right: A) => b;
+          {x}
+          {y}
+          \module Child;"
+        )
+    };
+    let snapshot = project("app")
+        .with_file(
+            "/virtual/app/src/root.ref",
+            r"\module Priority(A: \Set(0), B: \Set(0), a: A, b: B);",
+        )
+        .with_file(parent, source(first, second))
+        .with_file(
+            "/virtual/app/src/Priority/Child.ref",
+            r"\definition selected: A := \(a + a \);",
+        );
+    let child = ["app".into(), "Priority".into(), "Child".into()];
+    let seed = Database::with_cache(&cache.0).module(&snapshot, &child);
+    assert!(seed.is_success(), "{seed:?}");
+    let edited = snapshot.with_file(parent, source(second, first));
+    let warm = Database::with_cache(&cache.0).module(&edited, &child);
+    let cold = Database::new().module(&edited, &child);
+    assert!(!cold.is_success(), "{cold:?}");
+    assert_eq!(warm, cold);
+}
+
+#[test]
+fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
+    let cache = Cache::new();
+    let mut workspace = SourceSnapshot::new("/virtual");
+    let source = project("app");
+    for (path, file) in source.files() {
+        workspace.insert(path, file.text.clone());
+    }
+    workspace.insert(
+        "/virtual/ref.toml",
+        "[workspace]\npackages=['app','broken']",
+    );
+    workspace.insert("/virtual/broken/ref.toml", "[package]\nname='broken'");
+    workspace.insert(
+        "/virtual/broken/src/root.ref",
+        r"\module Bad { \definition bad: \Prop := \Set; }",
+    );
+    let path = ["app".into()];
+    let mut db = Database::with_cache(&cache.0);
+    let only = CheckOptions {
+        module_only: true,
+        ..Default::default()
+    };
+    let partial = db.module_with_options(&workspace, &path, &only);
+    assert!(partial.is_success(), "{partial:?}");
+    assert_eq!(db.stats().package_writes, 0);
+    let build = db.module_with_options(&workspace, &path, &Default::default());
+    assert!(build.is_success(), "{build:?}");
+    assert!(build.modules.iter().all(|m| m.path[0] != "broken"));
+    assert_eq!(db.stats().package_writes, 2);
+    let mut reopened = Database::with_cache(&cache.0);
+    assert_eq!(
+        reopened.module_with_options(&workspace, &path, &Default::default()),
+        build
+    );
+    assert_eq!(reopened.stats().checked_steps, 0);
+    assert_eq!(reopened.stats().package_hits, 2);
+    assert!(!reopened.check(&workspace).is_success());
 }

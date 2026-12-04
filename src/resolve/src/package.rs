@@ -72,6 +72,7 @@ impl StoredMacro {
 #[derive(Relocate, serde::Serialize, serde::Deserialize)]
 pub struct PackageExport {
     allocations: Allocations,
+    sites: [Vec<identities::Site>; 5],
     data: Resolver,
     scopes: Vec<(ModuleId, Scope)>,
     scope_macros: Vec<(ModuleId, Vec<StoredMacro>, Vec<StoredMacro>)>,
@@ -80,6 +81,23 @@ pub struct PackageExport {
     roots: Vec<Module>,
 }
 impl PackageExport {
+    pub fn omit_deferred_bodies(&mut self) {
+        for syntax in self.data.deferred.values_mut() {
+            syntax.0.body = syntax::syntax::ModuleBody::External;
+            syntax.0.declaration_spans.clear();
+        }
+    }
+
+    pub fn semantic_ids(&self) -> impl Iterator<Item = (Identity, [u8; 32])> + '_ {
+        SPACES
+            .into_iter()
+            .zip(self.allocations.0.iter().zip(&self.sites))
+            .flat_map(|(space, (ids, sites))| {
+                ids.iter()
+                    .zip(sites)
+                    .map(move |(id, site)| (Identity::scalar(space, *id), site.digest()))
+            })
+    }
     pub fn owned_ids(&self) -> Vec<Identity> {
         SPACES
             .into_iter()
@@ -158,6 +176,12 @@ impl Session {
         let own_module = |id: &ModuleId| (boundary.counters[0]..ends[0]).contains(&(id.0 as u64));
         let own_binding = |id: &BindingId| (boundary.counters[1]..ends[1]).contains(&id.0);
         let mut data = Resolver {
+            selected_modules: r
+                .selected_modules
+                .iter()
+                .filter(|(from, _)| own_module(from))
+                .copied()
+                .collect(),
             declarations: r.declarations[boundary.declarations..].to_vec(),
             references: RefCell::new(r.references.borrow()[boundary.references..].to_vec()),
             order: r.order[boundary.order..].to_vec(),
@@ -319,6 +343,12 @@ impl Session {
         let mut definitions: Vec<_> = definitions.into_values().collect();
         definitions.sort_by_key(|definition| definition.id.0);
         Ok(PackageExport {
+            sites: std::array::from_fn(|i| {
+                let offset = u64::from(i == 0);
+                r.sites.borrow().entries[i]
+                    [(boundary.counters[i] - offset) as usize..(ends[i] - offset) as usize]
+                    .to_vec()
+            }),
             allocations: Allocations(std::array::from_fn(|i| {
                 (boundary.counters[i]..ends[i]).collect()
             })),
@@ -331,6 +361,27 @@ impl Session {
         })
     }
 
+    pub fn match_resolved(
+        &self,
+        package: &PackageExport,
+        relocation: &mut Relocation,
+    ) -> artifact::Result<()> {
+        let sites = self.resolver.sites.borrow();
+        let mut current = HashMap::new();
+        for (index, space) in SPACES.iter().enumerate() {
+            let offset = u64::from(index == 0);
+            for (ordinal, site) in sites.entries[index].iter().enumerate() {
+                current.insert((*space, site.digest()), ordinal as u64 + offset);
+            }
+        }
+        for (id, digest) in package.semantic_ids() {
+            let target = current
+                .get(&(id.space(), digest))
+                .ok_or_else(|| artifact::Error(format!("missing resolved site {id:?}")))?;
+            relocation.insert_identity(id.clone(), Identity::scalar(id.space(), *target))?;
+        }
+        Ok(())
+    }
     /// Reserve all package identities before relocating any forward references.
     /// Reservation only updates the caller's map; a rejected import leaves this
     /// session unchanged.
@@ -571,6 +622,11 @@ impl Session {
         Arc::make_mut(&mut r.scopes[0].children).extend(package.root_children);
         r.scopes
             .extend(package.scopes.into_iter().map(|(_, scope)| scope));
+        for (space, sites) in package.sites.into_iter().enumerate() {
+            for site in sites {
+                r.sites.get_mut().append(space, site);
+            }
+        }
         let data = package.data;
         r.declarations.extend(data.declarations);
         r.references.get_mut().extend(data.references.into_inner());
@@ -590,6 +646,7 @@ impl Session {
         r.parameter_signatures.extend(data.parameter_signatures);
         r.front_definitions.extend(data.front_definitions);
         r.structure_values.extend(data.structure_values);
+        r.selected_modules.extend(data.selected_modules);
         Arc::make_mut(&mut r.imports).extend(Arc::unwrap_or_clone(data.imports));
         Arc::make_mut(&mut r.global_bindings).extend(Arc::unwrap_or_clone(data.global_bindings));
         r.computation_bindings.extend(data.computation_bindings);

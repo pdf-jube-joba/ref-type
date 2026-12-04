@@ -10,7 +10,7 @@ use crate::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -72,7 +72,15 @@ pub struct Import {
 
 /// Type-checking steps in lexical and import dependency order.
 #[derive(
-    artifact::Relocate, serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+    artifact::Relocate,
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
 )]
 pub enum CheckStep {
     Parameters(ModuleId),
@@ -155,6 +163,8 @@ mod scope_checkpoint;
 mod argument_environment;
 use argument_environment::Arguments;
 
+#[path = "identities.rs"]
+mod identities;
 #[path = "selection.rs"]
 mod selection;
 use selection::Selection;
@@ -201,6 +211,7 @@ struct Resolver {
     imports: Arc<HashMap<BindingId, Import>>,
     #[serde(with = "selection")]
     module_selections: FxHashMap<ModuleId, Arc<Selection>>,
+    sites: RefCell<identities::Sites>,
     next_binding: u64,
     next_expression: u64,
     next_macro: u64,
@@ -220,6 +231,7 @@ struct Resolver {
     order: Vec<CheckStep>,
     work: FxHashMap<ModuleId, MacroWork>,
     dependency_stack: Vec<(ModuleId, usize)>,
+    selected_modules: BTreeSet<(ModuleId, ModuleId)>,
     declaration_counts: FxHashMap<ModuleId, usize>,
     pending_macro_import: Option<ModuleItem>,
     child_term_scopes: FxHashMap<ModuleId, TermScope>,
@@ -340,6 +352,45 @@ impl Session {
         ]
     }
 
+    pub fn reserve_root(&mut self, module: &syntax::syntax::Module) {
+        let resolver = &mut self.resolver;
+        if resolver.scopes.is_empty() {
+            resolver.scopes.push(Scope::default());
+        }
+        fn defer(resolver: &mut Resolver, id: ModuleId, module: &syntax::syntax::Module) {
+            let children: Vec<_> = match &resolver.input[&id].body {
+                ModuleBody::Inline(items) => items
+                    .iter()
+                    .filter_map(|item| {
+                        if let ModuleItem::ChildModule { module } = item {
+                            Some(module.id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                ModuleBody::External => Vec::new(),
+            };
+            if let syntax::syntax::ModuleBody::Inline(items) = &module.body {
+                for (id, child) in children.into_iter().zip(items.iter().filter_map(|item| {
+                    if let syntax::syntax::ModuleItem::ChildModule { module } = item {
+                        Some(module.as_ref())
+                    } else {
+                        None
+                    }
+                })) {
+                    defer(resolver, id, child);
+                }
+            }
+            resolver.deferred.insert(id, DeferredSyntax(module.clone()));
+        }
+        let mut root = lower::module_headers(module);
+        resolver.reserve(ModuleId(0), &mut root);
+        defer(resolver, root.id, module);
+        resolver.changed_roots.insert(root.id);
+        self.roots.push(root);
+    }
+
     pub fn append(&mut self, module: &syntax::syntax::Module) -> Result<Project, Diagnostic> {
         self.append_selected(module, None)
     }
@@ -353,56 +404,23 @@ impl Session {
         selected: Option<&std::collections::BTreeSet<Vec<String>>>,
     ) -> Result<Project, Diagnostic> {
         let _cost = timing::costs::Scope::enter("resolve.package");
-        let exists = self.contains_package(module.name.as_str());
+        if !self.contains_package(module.name.as_str()) {
+            self.reserve_root(module);
+        }
         let resolver = &mut self.resolver;
-        if resolver.scopes.is_empty() {
-            resolver.scopes.push(Scope::default());
-        }
-        if !exists {
-            fn defer(resolver: &mut Resolver, id: ModuleId, module: &syntax::syntax::Module) {
-                let children: Vec<_> = match &resolver.input[&id].body {
-                    ModuleBody::Inline(items) => items
-                        .iter()
-                        .filter_map(|item| {
-                            if let ModuleItem::ChildModule { module } = item {
-                                Some(module.id)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                    ModuleBody::External => Vec::new(),
-                };
-                if let syntax::syntax::ModuleBody::Inline(items) = &module.body {
-                    for (id, child) in children.into_iter().zip(items.iter().filter_map(|item| {
-                        if let syntax::syntax::ModuleItem::ChildModule { module } = item {
-                            Some(module.as_ref())
-                        } else {
-                            None
-                        }
-                    })) {
-                        defer(resolver, id, child);
-                    }
-                }
-                resolver.deferred.insert(id, DeferredSyntax(module.clone()));
-            }
-            let mut root = lower::module_headers(module);
-            resolver.reserve(ModuleId(0), &mut root);
-            defer(resolver, root.id, module);
-            resolver.changed_roots.insert(root.id);
-            self.roots.push(root);
-        }
         let mut ids: Vec<_> = resolver
             .input
             .keys()
             .copied()
             .filter(|id| {
                 let path = &resolver.paths[id];
-                path.first()
-                    .is_some_and(|name| name == module.name.as_str())
-                    && selected.is_none_or(|selected| {
-                        selected.iter().any(|request| request.starts_with(path))
-                    })
+                selected.map_or_else(
+                    || {
+                        path.first()
+                            .is_some_and(|name| name == module.name.as_str())
+                    },
+                    |selected| selected.iter().any(|request| request.starts_with(path)),
+                )
             })
             .collect();
         ids.sort_by_key(|id| id.0);
@@ -506,8 +524,28 @@ impl Session {
         }
     }
 
+    pub fn deferred_paths(&self) -> impl Iterator<Item = &[String]> {
+        self.resolver
+            .deferred
+            .keys()
+            .map(|id| self.resolver.paths[id].as_slice())
+    }
+
+    pub fn attach_deferred(
+        &mut self,
+        source: impl Fn(&[String]) -> Option<syntax::syntax::Module>,
+    ) -> Option<()> {
+        for (id, syntax) in &mut self.resolver.deferred {
+            syntax.0 = source(&self.resolver.paths[id])?;
+        }
+        Some(())
+    }
+
     pub fn visit_source_dependencies(&self, mut visit: impl FnMut(&[String], &[String])) {
         let r = &self.resolver;
+        for &(from, to) in &r.selected_modules {
+            visit(&r.path(from), &r.path(to));
+        }
         for import in r.imports.values() {
             visit(&r.path(import.owner), &r.path(import.target));
         }
@@ -615,11 +653,16 @@ impl Session {
 impl Resolver {
     fn fresh_hygiene(&self) -> u64 {
         let identity = self.next_hygiene.get();
+        self.current_site(4, "hygiene");
         self.next_hygiene.set(identity + 1);
         identity
     }
 
     fn binding(&mut self, name: &mut Identifier) -> BindingId {
+        self.current_site(1, name.as_str());
+        self.assign_binding(name)
+    }
+    fn assign_binding(&mut self, name: &mut Identifier) -> BindingId {
         let id = BindingId(self.next_binding);
         self.next_binding += 1;
         name.1 = Some(id);
@@ -628,7 +671,7 @@ impl Resolver {
     fn reserve(&mut self, parent: ModuleId, module: &mut Module) {
         let _cost = timing::costs::Scope::enter("resolve.reserve");
         module.id = ModuleId(self.scopes.len() as u32);
-        self.binding(&mut module.name);
+        self.assign_binding(&mut module.name);
         let occurrence = self
             .occurrences
             .entry((parent, module.name.0.clone()))
@@ -641,6 +684,7 @@ impl Resolver {
         };
         let mut path = self.paths.get(&parent).cloned().unwrap_or_default();
         path.push(component);
+        self.source_module_site(&path);
         self.paths.insert(module.id, path);
         let _time = timing::Scope::module(|| self.path(module.id));
         self.scopes.push(Scope {
@@ -695,6 +739,7 @@ impl Resolver {
     fn lexical(&mut self, exp: &mut SExp, scopes: &mut Vec<LocalScope>) {
         let _cost = timing::costs::Scope::enter("resolve.lexical");
         let order = self.next_expression;
+        self.current_site(3, "expression");
         self.next_expression += 1;
         bindings::alpha_rename(exp, bindings::Mode::Resolved(order), &mut 0, scopes);
     }
@@ -1283,6 +1328,7 @@ impl Resolver {
                 self.location.as_ref().map_or(0, |l| l.span.start),
                 self.next_macro as usize,
             ));
+        self.current_site(2, name.as_str());
         self.next_macro += 1;
         self.prepare_module_argument_bindings(template, &mut Vec::new());
         self.normalize_structures(template, &[])?;
@@ -1600,6 +1646,9 @@ impl Resolver {
                     })
                 })?;
             target = self.origins.get(&target).copied().unwrap_or(target);
+            if self.current != ModuleId(0) && self.current != target {
+                self.selected_modules.insert((self.current, target));
+            }
             if self.input.contains_key(&target) && !self.in_current_module_chain(target) {
                 self.module(target)?;
             }
@@ -1760,6 +1809,7 @@ impl Resolver {
             }
             remapping.insert(source, id);
             scope.remapping = remapping.clone();
+            self.current_site(0, "alias");
             self.scopes.push(scope);
             self.origins
                 .insert(id, self.origins.get(&source).copied().unwrap_or(source));
@@ -1779,6 +1829,7 @@ impl Resolver {
                 return *id;
             }
             let id = ModuleId(resolver.scopes.len() as u32);
+            resolver.current_site(0, "instance");
             resolver.scopes.push(Scope::default());
             map.insert(source, id);
             allocated.insert(source, id);

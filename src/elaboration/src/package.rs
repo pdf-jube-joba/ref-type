@@ -84,6 +84,37 @@ fn serialize_workspace<S: serde::Serializer>(
 }
 
 impl PackageChecker {
+    pub fn reserve_roots(&mut self, roots: &[Module]) {
+        for root in roots {
+            self.resolution.reserve_root(root);
+        }
+    }
+
+    pub fn deferred_paths(&self) -> impl Iterator<Item = &[String]> {
+        self.resolution.deferred_paths()
+    }
+
+    pub fn attach_deferred(&mut self, source: impl Fn(&[String]) -> Option<Module>) -> Option<()> {
+        self.resolution.attach_deferred(source)
+    }
+
+    pub fn check_reachable(
+        &mut self,
+        module: &Module,
+        paths: &BTreeSet<Vec<String>>,
+        mut progress: impl FnMut(PackageProgress),
+    ) -> Result<(), crate::Diagnostic> {
+        self.append_selection(
+            module,
+            Some(0),
+            Some(paths),
+            None,
+            None,
+            true,
+            |_, event| progress(event),
+        )
+    }
+
     /// Position immediately after the last completed step in this snapshot.
     pub fn checkpoint_position(&self) -> usize {
         self.completed.last().map_or(0, |position| position + 1)
@@ -159,49 +190,6 @@ impl PackageChecker {
         .then_some(self.completed.len())
     }
 
-    pub fn checked_environment(&self) -> Option<postcard::Result<Vec<u8>>> {
-        self.complete_prefix()?;
-        Some(crate::checkpoint::serialize(&self.workspace))
-    }
-
-    pub fn restore_checked_environment(&mut self, start: usize, bytes: &[u8]) -> bool {
-        let end = self.resolution.order().len();
-        if self.pending
-            || self.completed.len() != start
-            || self.checkpoint_position() != start
-            || end <= start
-        {
-            return false;
-        }
-        let Some(restored) = Checker::restore_environment(bytes) else {
-            return false;
-        };
-        self.workspace = restored.workspace;
-        self.workspace
-            .restore_artifact_analysis(&self.resolution.references());
-        let checked = (start..end).collect();
-        self.resolution.retire_checked_bodies(&checked);
-        self.completed.extend(checked);
-        self.steps = end;
-        true
-    }
-
-    /// Live shared syntax retained by this checker, excluding source snapshots.
-    pub fn expression_count(&self) -> usize {
-        self.workspace.crate_env.arena().core.len()
-    }
-
-    /// Live syntax and namespace entries, before portable export scratch tables.
-    pub fn artifact_entry_count(&self) -> usize {
-        self.expression_count() + self.workspace.crate_env.namespace_entry_count()
-    }
-
-    pub fn prepare_export(&mut self) {
-        if self.artifact_entry_count() > 500_000 {
-            self.workspace.crate_env.clear_judgements();
-        }
-    }
-
     pub fn append(
         &mut self,
         module: &Module,
@@ -222,7 +210,7 @@ impl PackageChecker {
         interval: Option<Duration>,
         mut progress: impl FnMut(PackageProgress),
     ) -> Result<(), crate::Diagnostic> {
-        self.append_selection(module, None, None, interval, None, |_, event| {
+        self.append_selection(module, None, None, interval, None, false, |_, event| {
             progress(event)
         })
     }
@@ -240,6 +228,7 @@ impl PackageChecker {
             Some(selected_paths),
             interval,
             None,
+            false,
             |_, event| progress(event),
         )
     }
@@ -267,6 +256,7 @@ impl PackageChecker {
                 boundary,
                 catalog,
             }),
+            false,
             |_, event| progress(event),
         )
     }
@@ -297,6 +287,7 @@ impl PackageChecker {
             Some(selected_paths),
             interval,
             None,
+            false,
             progress,
         )
     }
@@ -308,6 +299,7 @@ impl PackageChecker {
         selected_paths: Option<&BTreeSet<Vec<String>>>,
         mut interval: Option<Duration>,
         mut artifact_checkpoint: Option<ArtifactCheckpoint<'_>>,
+        all_resolved: bool,
         mut progress: impl FnMut(usize, PackageProgress),
     ) -> Result<(), crate::Diagnostic> {
         self.workspace.release_resolution_tables();
@@ -412,7 +404,8 @@ impl PackageChecker {
                         })
                     },
                 );
-                (requested && !self.completed.contains(&position)).then_some(position)
+                ((requested || all_resolved) && !self.completed.contains(&position))
+                    .then_some(position)
             })
             .collect();
         let start = selected.first().copied().unwrap_or(end);
