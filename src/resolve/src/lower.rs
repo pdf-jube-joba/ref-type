@@ -137,7 +137,7 @@ fn module_with_items(
 
 pub(crate) fn module_headers(module: &syntax::opening::ScopedModule<'_>) -> hir::Module {
     let header = hir::OpeningBoundary {
-        position: module.opening.position,
+        position: Some(module.opening.position),
         ..Default::default()
     };
     module_with_items(module.source.clone(), header, |_| {
@@ -166,7 +166,7 @@ pub(crate) fn deferred_module(
         hir::ModuleBody::External => None,
     };
     let boundary = hir::OpeningBoundary {
-        position: opening.position,
+        position: Some(opening.position),
         imports_end: opening.imports.len(),
         invalid_at: opening.invalid_at,
     };

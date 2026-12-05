@@ -492,3 +492,26 @@ expect = "accept"
   }
 }
 ```
+
+## Macro calls in structure-valued definitions
+
+A structure-valued definition keeps the macro scope of the source declaration.
+
+```toml case
+id = "structure-definition-macro-scope"
+scope = "package"
+expect = "accept"
+```
+
+```ref file=src/root.ref
+\module Proofs {
+  \macro identity($x) := $x;
+}
+\module Client {
+  \import { @Proofs[] \as Proofs };
+  \use { @Proofs.identity };
+  \structure Box := { Carrier: \Set, element: Carrier };
+  \inductive Unit: \Set := | unit: Unit;
+  \definition boxed: Box := Box { Carrier := Unit, element := identity!{Unit::unit} };
+}
+```

@@ -66,7 +66,7 @@ impl Name {
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Debug, Default, Clone, Copy)]
 pub struct OpeningBoundary {
-    pub position: usize,
+    pub position: Option<usize>,
     pub imports_end: usize,
     pub invalid_at: Option<usize>,
 }

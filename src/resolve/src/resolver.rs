@@ -129,7 +129,7 @@ struct TermScope {
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Clone, Default)]
 struct DeclarationSite {
-    position: usize,
+    position: Option<usize>,
     terms: Option<TermScope>,
 }
 
@@ -1296,7 +1296,7 @@ impl Resolver {
             .then_some(0)
         });
         for (distance, (_, scope, site)) in self.lexical_scopes(module).enumerate() {
-            let limit = site.map(|s| s.position).or(local_limit);
+            let limit = site.and_then(|s| s.position).or(local_limit);
             result.extend(
                 scope
                     .macros
