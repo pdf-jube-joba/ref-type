@@ -17,7 +17,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub const TYPED_CACHE_DIRECTORY: &str = "typed-units-v2";
 pub const DEFAULT_CACHE_BUDGET: u64 = u64::MAX;
+const MAX_SCOPE_BASES: usize = 4;
+const MAX_DICTIONARY_BYTES: usize = 8 * 1024 * 1024;
+const DICTIONARY_CODEC: u8 = 3;
 const MAX_OBJECT: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
@@ -51,6 +55,7 @@ pub struct StoreManifest {
     pub validity: Fingerprint,
     pub input: Fingerprint,
     pub coverage: Vec<Vec<String>>,
+    pub scope_bases: Vec<ObjectRef>,
     pub edges: Vec<(Vec<String>, Vec<String>)>,
     pub dependencies: Vec<Fingerprint>,
     pub results: Vec<(Vec<String>, ObjectRef)>,
@@ -61,6 +66,14 @@ pub struct StoreManifest {
     pub graph: Vec<ObjectRef>,
 }
 impl StoreManifest {
+    fn typed_object(&self, kind: ObjectKind) -> Option<&ObjectRef> {
+        match kind {
+            ObjectKind::Resolver => self.resolver.as_ref(),
+            ObjectKind::Environment => self.environment.as_ref(),
+            _ => None,
+        }
+    }
+
     fn objects(&self) -> impl Iterator<Item = &ObjectRef> {
         self.results
             .iter()
@@ -69,6 +82,7 @@ impl StoreManifest {
             .chain(self.environment.iter())
             .chain(self.checkpoint.iter())
             .chain(self.graph.iter())
+            .chain(self.scope_bases.iter())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -276,7 +290,10 @@ impl Drop for Lease {
     }
 }
 
+type ScopeDictionary = (Fingerprint, Vec<u8>);
+
 pub struct ArtifactStore {
+    scope_dictionaries: Mutex<[Option<ScopeDictionary>; 2]>,
     root: PathBuf,
     budget: AtomicU64,
     pending_bytes: AtomicU64,
@@ -339,6 +356,7 @@ pub fn deserialize<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CacheError> {
 impl ArtifactStore {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
+            scope_dictionaries: Mutex::default(),
             root: directory.into(),
             budget: AtomicU64::new(DEFAULT_CACHE_BUDGET),
             pending_bytes: AtomicU64::new(0),
@@ -717,12 +735,13 @@ impl ArtifactStore {
         &self,
         kind: ObjectKind,
         payload: &[u8],
+        dictionary: Option<&[u8]>,
     ) -> Result<(ObjectRef, Vec<u8>), CacheError> {
         if payload.len() as u64 > MAX_OBJECT {
             return Err(invalid(MissReason::SizeLimit));
         }
         let started = Instant::now();
-        let (codec, compressed) = compress(payload)?;
+        let (codec, compressed) = compress(payload, dictionary)?;
         self.stats.lock().unwrap().compression_time += started.elapsed();
         if compressed.len() as u64 > MAX_OBJECT {
             return Err(invalid(MissReason::SizeLimit));
@@ -743,7 +762,8 @@ impl ArtifactStore {
     }
 
     pub fn write_object(&self, kind: ObjectKind, payload: &[u8]) -> Result<ObjectRef, CacheError> {
-        self.store_object(kind, payload, false)
+        self.store_object(kind, payload, false, None)
+            .map(|(object, _)| object)
     }
     #[cfg(test)]
     pub(crate) fn write_checkpoint_object(
@@ -751,17 +771,19 @@ impl ArtifactStore {
         kind: ObjectKind,
         payload: &[u8],
     ) -> Result<ObjectRef, CacheError> {
-        self.store_object(kind, payload, true)
+        self.store_object(kind, payload, true, None)
+            .map(|(object, _)| object)
     }
     fn store_object(
         &self,
         kind: ObjectKind,
         payload: &[u8],
         checkpoint: bool,
-    ) -> Result<ObjectRef, CacheError> {
+        dictionary: Option<&[u8]>,
+    ) -> Result<(ObjectRef, bool), CacheError> {
         self.failure(
             (|| {
-                let (object, bytes) = self.encode_object(kind, payload)?;
+                let (object, bytes) = self.encode_object(kind, payload, dictionary)?;
                 {
                     let _lock = self.lock()?;
                     if checkpoint {
@@ -790,10 +812,81 @@ impl ArtifactStore {
                         stats.environment_write_bytes += bytes.len() as u64;
                     }
                 }
-                Ok(object)
+                Ok((object, bytes[9] == DICTIONARY_CODEC))
             })(),
             true,
         )
+    }
+    pub(crate) fn write_scope_object(
+        &self,
+        kind: ObjectKind,
+        payload: &[u8],
+        base: Option<(&StoreManifest, &[u8])>,
+        bases: &mut Vec<ObjectRef>,
+    ) -> Result<ObjectRef, CacheError> {
+        let base = base.and_then(|(manifest, bytes)| {
+            let tip = manifest.typed_object(kind)?;
+            let ancestors = manifest
+                .scope_bases
+                .iter()
+                .filter(|o| o.kind == kind)
+                .collect::<Vec<_>>();
+            (ancestors.len() < MAX_SCOPE_BASES).then_some((ancestors, tip, bytes))
+        });
+        let (object, used) = self.store_object(
+            kind,
+            payload,
+            false,
+            base.as_ref().map(|(_, _, bytes)| *bytes),
+        )?;
+        if let Some((ancestors, tip, _)) = base.filter(|_| used) {
+            bases.extend(ancestors.into_iter().cloned());
+            bases.push(tip.clone());
+        }
+        Ok(object)
+    }
+
+    pub(crate) fn read_scope_object(
+        &self,
+        manifest: &StoreManifest,
+        kind: ObjectKind,
+    ) -> Result<Vec<u8>, CacheError> {
+        let tip = manifest
+            .typed_object(kind)
+            .ok_or_else(|| invalid(MissReason::Corrupt))?;
+        let parts: Vec<_> = manifest
+            .scope_bases
+            .iter()
+            .filter(|o| o.kind == kind)
+            .chain([tip])
+            .collect();
+        if parts.len() > MAX_SCOPE_BASES + 1 || tip.kind != kind {
+            return Err(invalid(MissReason::Corrupt));
+        }
+        if parts.len() == 1 {
+            return self.read_pinned_object(tip);
+        }
+        let (tip, ancestors) = parts.split_last().unwrap();
+        let slot = usize::from(kind == ObjectKind::Environment);
+        let mut dictionaries = self.scope_dictionaries.lock().unwrap();
+        let saved = &mut dictionaries[slot];
+        let start = saved
+            .as_ref()
+            .and_then(|(key, _)| ancestors.iter().position(|part| &part.digest == key))
+            .map_or(0, |i| i + 1);
+        if start == 0 {
+            *saved = None;
+        }
+        for ancestor in &ancestors[start..] {
+            let mut bytes =
+                self.decode_pinned_object(ancestor, saved.as_ref().map(|(_, b)| b.as_slice()))?;
+            let begin = bytes.len().saturating_sub(MAX_DICTIONARY_BYTES);
+            if begin > 0 {
+                bytes = bytes.split_off(begin);
+            }
+            *saved = Some((ancestor.digest, bytes));
+        }
+        self.decode_pinned_object(tip, saved.as_ref().map(|(_, b)| b.as_slice()))
     }
     pub fn read_object(&self, object: &ObjectRef) -> Result<Vec<u8>, CacheError> {
         self.pin_objects(&[object])?;
@@ -830,6 +923,13 @@ impl ArtifactStore {
     }
 
     pub(crate) fn read_pinned_object(&self, object: &ObjectRef) -> Result<Vec<u8>, CacheError> {
+        self.decode_pinned_object(object, None)
+    }
+    fn decode_pinned_object(
+        &self,
+        object: &ObjectRef,
+        dictionary: Option<&[u8]>,
+    ) -> Result<Vec<u8>, CacheError> {
         self.failure(
             (|| {
                 let bytes = read_bounded(
@@ -864,7 +964,7 @@ impl ArtifactStore {
                     return Err(invalid(MissReason::Corrupt));
                 }
                 let started = Instant::now();
-                let payload = decompress(bytes[9], &bytes[HEADER..], decoded)?;
+                let payload = decompress(bytes[9], &bytes[HEADER..], decoded, dictionary)?;
                 if payload.len() as u64 != decoded || fingerprint(&payload) != bytes[28..60] {
                     return Err(invalid(MissReason::Corrupt));
                 }
@@ -1486,16 +1586,43 @@ fn old_temporary(path: &Path) -> bool {
             .is_some_and(|elapsed| elapsed > Duration::from_secs(3600))
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn compress(bytes: &[u8]) -> Result<(u8, Vec<u8>), CacheError> {
-    zstd::stream::encode_all(bytes, 3)
-        .map(|bytes| (1, bytes))
-        .map_err(|e| CacheError::Codec(e.to_string()))
+fn compress(bytes: &[u8], dictionary: Option<&[u8]>) -> Result<(u8, Vec<u8>), CacheError> {
+    let codec = |e: std::io::Error| CacheError::Codec(e.to_string());
+    let full = zstd::stream::encode_all(bytes, 3).map_err(codec)?;
+    if let Some(base) = dictionary.filter(|base| base.len() >= 1024 && bytes.len() >= 1024) {
+        let mut compressor =
+            zstd::bulk::Compressor::with_dictionary(3, scope_dictionary(base)).map_err(codec)?;
+        let delta = compressor.compress(bytes).map_err(codec)?;
+        if delta.len() + 128 < full.len() - full.len() / 8 {
+            return Ok((DICTIONARY_CODEC, delta));
+        }
+    }
+    Ok((1, full))
 }
 #[cfg(target_arch = "wasm32")]
-fn compress(bytes: &[u8]) -> Result<(u8, Vec<u8>), CacheError> {
+fn compress(bytes: &[u8], _: Option<&[u8]>) -> Result<(u8, Vec<u8>), CacheError> {
     Ok((2, miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6)))
 }
-fn decompress(codec: u8, bytes: &[u8], limit: u64) -> Result<Vec<u8>, CacheError> {
+#[cfg(not(target_arch = "wasm32"))]
+fn scope_dictionary(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.len().saturating_sub(MAX_DICTIONARY_BYTES)..]
+}
+
+fn decompress(
+    codec: u8,
+    bytes: &[u8],
+    limit: u64,
+    dictionary: Option<&[u8]>,
+) -> Result<Vec<u8>, CacheError> {
+    if (codec == DICTIONARY_CODEC) != dictionary.is_some() {
+        return Err(invalid(MissReason::Corrupt));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(base) = dictionary {
+        return zstd::bulk::Decompressor::with_dictionary(scope_dictionary(base))
+            .and_then(|mut decoder| decoder.decompress(bytes, limit as usize))
+            .map_err(|e| CacheError::Codec(e.to_string()));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if codec == 1 {
         let decoder = zstd::stream::read::Decoder::new(bytes)
@@ -1560,6 +1687,61 @@ mod tests {
             ..StoreManifest::default()
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_scope_payload_requires_an_intact_published_dictionary() {
+        let directory = Directory::new();
+        let store = directory.store();
+        let bytes: Vec<_> = (0..1024_u32)
+            .flat_map(|i| fingerprint(&i.to_le_bytes()))
+            .collect();
+        let base = StoreManifest {
+            key: fingerprint(b"base"),
+            environment: Some(store.write_object(ObjectKind::Environment, &bytes).unwrap()),
+            ..Default::default()
+        };
+        store.publish(&base).unwrap();
+        let mut edited = bytes.clone();
+        edited[4096..4100].copy_from_slice(b"edit");
+        let mut child = StoreManifest {
+            key: fingerprint(b"child"),
+            ..Default::default()
+        };
+        child.environment = Some(
+            store
+                .write_scope_object(
+                    ObjectKind::Environment,
+                    &edited,
+                    Some((&base, &bytes)),
+                    &mut child.scope_bases,
+                )
+                .unwrap(),
+        );
+        assert_eq!(child.scope_bases.len(), 1);
+        assert!(child.environment.as_ref().unwrap().stored_bytes < 1024);
+        assert!(store.read_manifest(&child.key).is_err());
+        store.publish(&child).unwrap();
+        let reopened = directory.store();
+        let record = reopened.read_manifest(&child.key).unwrap();
+        assert_eq!(
+            reopened
+                .read_scope_object(&record, ObjectKind::Environment)
+                .unwrap(),
+            edited
+        );
+        fs::write(
+            store.object_path(&child.scope_bases[0].digest),
+            b"truncated",
+        )
+        .unwrap();
+        assert!(
+            directory
+                .store()
+                .read_scope_object(&record, ObjectKind::Environment)
+                .is_err()
+        );
+    }
+
     #[test]
     fn collection_index_matches_oldest_eligible_scan_and_shared_object_lifetimes() {
         fn key(n: u32) -> Fingerprint {

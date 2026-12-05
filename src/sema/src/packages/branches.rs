@@ -1,9 +1,68 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Build,
+    Standalone,
+    Dependency,
+}
+
 struct Baseline {
     checker: Vec<u8>,
     catalog: ArtifactCatalog,
     verified: Paths,
+}
+
+struct Branch {
+    cone: Paths,
+    manifest: StoreManifest,
+    artifact: Option<Arc<PackageArtifact>>,
+}
+
+impl Branch {
+    fn unit(&self, run: &Run<'_, '_>) -> Result<MemoryUnit, String> {
+        let artifact = self
+            .artifact
+            .clone()
+            .or_else(|| Run::load_artifact(run.db.disk.as_ref()?.store(), &self.manifest))
+            .ok_or("checked scope objects are unavailable")?;
+        Ok(MemoryUnit {
+            manifest: self.manifest.clone(),
+            artifact,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Branches {
+    entries: Vec<Branch>,
+    resident_bytes: usize,
+    first_resident: usize,
+}
+
+impl Branches {
+    fn add(&mut self, cone: Paths, unit: MemoryUnit, persisted: bool) {
+        let size = |a: &PackageArtifact| a.environment.len() + a.resolver.len();
+        self.resident_bytes += size(&unit.artifact);
+        self.entries.push(Branch {
+            cone,
+            manifest: unit.manifest,
+            artifact: Some(unit.artifact),
+        });
+        if persisted {
+            while self.resident_bytes > 16 * 1024 * 1024
+                && self.first_resident + 1 < self.entries.len()
+            {
+                let entry = &mut self.entries[self.first_resident];
+                if entry.manifest.environment.is_some()
+                    && let Some(artifact) = entry.artifact.take()
+                {
+                    self.resident_bytes -= size(&artifact);
+                }
+                self.first_resident += 1;
+            }
+        }
+    }
 }
 
 impl Run<'_, '_> {
@@ -40,14 +99,15 @@ impl Run<'_, '_> {
         &mut self,
         root: &syntax::Module,
         paths: &Paths,
-        standalone: bool,
+        purpose: Purpose,
         boundary: &mut ArtifactBoundary,
     ) -> Result<(), elaboration::Diagnostic> {
         let baseline = self.checker.checkpoint();
-        if standalone {
+        if purpose == Purpose::Standalone {
             self.checker.reserve_roots(self.inputs.graph.roots);
         }
         let Ok(bytes) = baseline else {
+            self.db.stats.scope_fallbacks += usize::from(purpose == Purpose::Dependency);
             return self.check(root, paths);
         };
         let base = Baseline {
@@ -55,15 +115,16 @@ impl Run<'_, '_> {
             catalog: self.catalog.clone(),
             verified: self.verified.clone(),
         };
-        let result = self.branch_plan(root, paths, standalone, &base, boundary);
+        let result = self.branch_plan(root, paths, purpose, &base, boundary);
         match result {
             Ok(result) => result,
             Err(error) => {
+                self.db.stats.scope_fallbacks += usize::from(purpose == Purpose::Dependency);
                 if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
                     eprintln!("branch assembly: {error}");
                 }
                 *boundary = self
-                    .reset(&base, standalone)
+                    .reset(&base, purpose == Purpose::Standalone)
                     .expect("valid checking baseline");
                 self.check(root, paths)
             }
@@ -74,7 +135,7 @@ impl Run<'_, '_> {
         &mut self,
         root: &syntax::Module,
         paths: &Paths,
-        standalone: bool,
+        purpose: Purpose,
         base: &Baseline,
         boundary: &mut ArtifactBoundary,
     ) -> Result<Result<(), elaboration::Diagnostic>, String> {
@@ -111,38 +172,101 @@ impl Run<'_, '_> {
             }
             members
         };
-        let cones: BTreeSet<_> = paths.iter().map(closure).collect();
-        let mut cones: Vec<_> = cones.into_iter().collect();
-        cones.sort_by_key(Paths::len);
-        let family = hash(&(b"verified-source-cones", self.inputs.namespace));
-        let mut units: Vec<(Paths, MemoryUnit)> = Vec::new();
-        let mut checked = Paths::new();
-        let mut disk_hits = BTreeSet::new();
-        let mut joined = BTreeSet::new();
-        let mut reused = Paths::new();
-        for cone in &cones {
-            let owner = hash(&(family, cone));
-            if let Some(unit) = self.read_unit(owner, cone, family, false)
+        let selected = if purpose == Purpose::Dependency {
+            paths
+                .iter()
+                .flat_map(&closure)
+                .filter(|p| p[0] == root.name.0)
+                .collect()
+        } else {
+            paths.clone()
+        };
+        let mut groups: BTreeMap<Paths, Paths> = BTreeMap::new();
+        for path in selected {
+            groups.entry(closure(&path)).or_default().insert(path);
+        }
+        let family = if purpose == Purpose::Dependency {
+            hash(&(b"generic-dependency-scope-v1", self.inputs.namespace))
+        } else {
+            hash(&(b"verified-source-cones", self.inputs.namespace))
+        };
+        let mut cones: Vec<_> = groups
+            .into_iter()
+            .map(|(cone, members)| {
+                let identity = if purpose == Purpose::Dependency {
+                    &members
+                } else {
+                    &cone
+                };
+                let owner = hash(&(family, identity));
+                (cone, owner)
+            })
+            .collect();
+        cones.sort_by_key(|(cone, _)| cone.len());
+        let lookup = |run: &Self, owner, cone: &Paths| {
+            let unit = run.read_unit(owner, cone, family, false)?;
+            (unit
+                .artifact
+                .dependencies()
+                .ok()?
+                .iter()
+                .all(|owner| base.catalog.contains(owner))
                 && resolved
                     .iter()
                     .filter(|(from, _)| unit.manifest.coverage.binary_search(from).is_ok())
                     .eq(&unit.manifest.edges)
                 && unit
                     .artifact
-                    .matches_unit(self.inputs.namespace, unit.manifest.validity)
-            {
+                    .matches_unit(run.inputs.namespace, unit.manifest.validity))
+            .then_some(unit)
+        };
+        if purpose == Purpose::Dependency {
+            let mut covered = Paths::new();
+            let mut hits = 0;
+            for (cone, owner) in cones.iter().rev() {
+                if cone.is_subset(&covered) {
+                    continue;
+                }
+                let Some(unit) = lookup(self, *owner, cone) else {
+                    break;
+                };
+                if self.join(root, &unit).is_err() {
+                    break;
+                }
+                covered.extend(unit.manifest.coverage);
+                hits += 1;
+            }
+            if paths.is_subset(&covered) {
+                self.db.stats.environment_hits += hits;
+                self.db.stats.scope_hits += hits;
+                self.report_cone_hits(&covered, &Paths::new());
+                return Ok(self.check(root, paths));
+            }
+            *boundary = self.reset(base, false)?;
+        }
+        let mut units = Branches::default();
+        let mut checked = Paths::new();
+        let mut disk_hits = BTreeSet::new();
+        let mut joined = BTreeSet::new();
+        let mut reused = Paths::new();
+        for (cone, owner) in &cones {
+            let owner = *owner;
+            if let Some(unit) = lookup(self, owner, cone) {
                 disk_hits.insert(owner);
-                units.push((cone.clone(), unit));
+                units.add(cone.clone(), unit, self.db.disk.is_some());
                 continue;
             }
-            let mut origin = self.reset(base, standalone)?;
+            let mut origin = self.reset(base, purpose == Purpose::Standalone)?;
             let projection = hash(&(self.family(), cone));
-            if standalone || !self.restore(projection, cone, false, Some(&mut origin)) {
-                for index in maximal(&units, cone) {
-                    let unit = &units[index].1;
-                    self.join(root, unit)?;
+            if purpose != Purpose::Build
+                || !self.restore(projection, cone, false, Some(&mut origin))
+            {
+                for index in maximal(&units.entries, cone) {
+                    let unit = units.entries[index].unit(self)?;
+                    self.join(root, &unit)?;
                     if disk_hits.contains(&unit.manifest.key) && joined.insert(unit.manifest.key) {
                         self.db.stats.environment_hits += 1;
+                        self.db.stats.scope_hits += usize::from(purpose == Purpose::Dependency);
                         reused.extend(unit.manifest.coverage.iter().cloned());
                     }
                 }
@@ -160,16 +284,35 @@ impl Run<'_, '_> {
                 .inputs
                 .receipt(owner, &coverage, &edges)
                 .ok_or("unknown checked source path")?;
-            let artifact = self
-                .checker
-                .export_verified_unit(
+            let dictionary = units
+                .entries
+                .iter()
+                .rev()
+                .find(|unit| {
+                    purpose == Purpose::Dependency
+                        && unit.cone.is_subset(cone)
+                        && unit.artifact.is_some()
+                })
+                .and_then(|u| u.artifact.as_ref().map(|a| (&u.manifest, a.as_ref())));
+            let mut catalog = base.catalog.clone();
+            let artifact = if purpose == Purpose::Dependency {
+                self.checker.export_verified_scope(
+                    self.inputs.namespace,
+                    validity,
+                    &origin,
+                    &mut catalog,
+                    dictionary.map(|(_, a)| a),
+                )
+            } else {
+                self.checker.export_verified_unit(
                     self.inputs.namespace,
                     validity,
                     true,
                     &origin,
-                    &mut base.catalog.clone(),
+                    &mut catalog,
                 )
-                .map_err(|e| e.to_string())?;
+            }
+            .map_err(|e| e.to_string())?;
             let manifest = StoreManifest {
                 key: owner,
                 input: family,
@@ -178,41 +321,38 @@ impl Run<'_, '_> {
                 edges,
                 ..Default::default()
             };
-            let unit = MemoryUnit {
+            let mut unit = MemoryUnit {
                 manifest,
                 artifact: Arc::new(artifact),
             };
             if let Some(disk) = &self.db.disk {
-                if let Err(e) = write(
-                    disk.store(),
-                    owner,
-                    family,
-                    validity,
-                    unit.manifest.coverage.clone(),
-                    unit.manifest.edges.clone(),
-                    &unit.artifact,
-                ) {
+                if let Err(e) = unit.publish(disk.store(), dictionary) {
                     self.db.stats.cache_write_failures += 1;
                     self.progress.storage_failed(e.to_string());
                 } else {
                     self.db.stats.environment_writes += 1;
+                    self.db.stats.scope_writes += usize::from(purpose == Purpose::Dependency);
                 }
             } else {
                 self.db.units.insert(owner, unit.clone());
                 self.db.stats.environment_writes += 1;
+                self.db.stats.scope_writes += usize::from(purpose == Purpose::Dependency);
             }
-            units.push((cone.clone(), unit));
+            units.add(cone.clone(), unit, self.db.disk.is_some());
         }
-        *boundary = self.reset(base, standalone)?;
-        for index in maximal(&units, &all) {
-            let unit = &units[index].1;
-            self.join(root, unit)?;
+        *boundary = self.reset(base, purpose == Purpose::Standalone)?;
+        for index in maximal(&units.entries, &all) {
+            let unit = units.entries[index].unit(self)?;
+            self.join(root, &unit)?;
             if disk_hits.contains(&unit.manifest.key) && joined.insert(unit.manifest.key) {
                 self.db.stats.environment_hits += 1;
+                self.db.stats.scope_hits += usize::from(purpose == Purpose::Dependency);
                 reused.extend(unit.manifest.coverage.iter().cloned());
             }
         }
-        self.catalog = base.catalog.clone();
+        if purpose != Purpose::Dependency {
+            self.catalog = base.catalog.clone();
+        }
         self.report_cone_hits(&reused, &checked);
         Ok(self.check(root, paths))
     }
@@ -227,10 +367,11 @@ impl Run<'_, '_> {
     }
 }
 
-fn maximal(units: &[(Paths, MemoryUnit)], within: &Paths) -> Vec<usize> {
+fn maximal(units: &[Branch], within: &Paths) -> Vec<usize> {
     let mut chosen = Vec::new();
     let mut covered = Paths::new();
-    for (i, (cone, _)) in units.iter().enumerate().rev() {
+    for (i, unit) in units.iter().enumerate().rev() {
+        let cone = &unit.cone;
         if cone.is_subset(within) && !cone.is_subset(&covered) {
             chosen.push(i);
             covered.extend(cone.iter().cloned());

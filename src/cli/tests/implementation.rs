@@ -226,7 +226,7 @@ fn checkpoint_save_failures_are_reported_without_progress_and_can_be_repaired() 
         r"\module Main { \definition P: \Prop := \forall (P: \Prop) -> P -> P; }",
     );
     let blocked = fixture.write(
-        "refcache/typed-units-v1/artifacts",
+        "refcache/typed-units-v2/artifacts",
         "blocked artifact directory",
     );
     let (output, report) = fixture.check_with_report(&fixture.0, &["--checkpoint-seconds", "0"]);
@@ -837,3 +837,7 @@ fn standalone_checked_units_survive_a_new_process_and_keep_partial_scope() {
     assert_eq!(warm.stderr, cold.stderr);
     assert_eq!(report["verified_modules"], empty["verified_modules"]);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "implementation/dependency_scopes.rs"]
+mod dependency_scopes;

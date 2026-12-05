@@ -81,6 +81,18 @@ pub struct PackageExport {
     roots: Vec<Module>,
 }
 impl PackageExport {
+    pub fn retain_join_sites(&mut self) {
+        self.data = Resolver {
+            order: std::mem::take(&mut self.data.order),
+            ..Default::default()
+        };
+        self.scopes.clear();
+        self.scope_macros.clear();
+        self.definitions.clear();
+        self.root_children.clear();
+        self.roots.clear();
+    }
+
     pub fn omit_deferred_bodies(&mut self) {
         for syntax in self.data.deferred.values_mut() {
             syntax.0.body = syntax::syntax::ModuleBody::External;
@@ -125,6 +137,15 @@ impl PackageExport {
 }
 
 impl Session {
+    pub fn resolved_source_paths(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        self.order().iter().map(|step| {
+            let module = match step {
+                CheckStep::Parameters(module) | CheckStep::Declaration { module, .. } => *module,
+            };
+            self.resolver.path(module)
+        })
+    }
+
     pub fn contains_package(&self, name: &str) -> bool {
         self.roots.iter().any(|module| module.name.as_str() == name)
     }

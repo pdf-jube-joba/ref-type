@@ -23,7 +23,7 @@ impl Drop for Cache {
 }
 
 fn cache_files(cache: &Cache, category: &str) -> Vec<PathBuf> {
-    let mut pending = vec![cache.0.join("typed-units-v1").join(category)];
+    let mut pending = vec![cache.0.join("typed-units-v2").join(category)];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -862,13 +862,16 @@ fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
     let mut seed = Database::with_cache(&cache.0);
     let expected = seed.module(&source, &path);
     assert!(expected.is_success());
-    let store = ArtifactStore::new(cache.0.join("typed-units-v1"));
+    let store = ArtifactStore::new(cache.0.join("typed-units-v2"));
     let mut changed = 0;
     for path in cache_files(&cache, "artifacts") {
         let bytes = fs::read(path).unwrap();
         let mut record: StoreManifest = sema::artifact_store::deserialize(&bytes[40..]).unwrap();
-        assert!(!record.edges.is_empty());
-        record.edges.pop();
+        if record.edges.pop().is_none() {
+            record
+                .edges
+                .push((record.coverage[0].clone(), vec!["missing".into()]));
+        }
         store.publish(&record).unwrap();
         changed += 1;
     }

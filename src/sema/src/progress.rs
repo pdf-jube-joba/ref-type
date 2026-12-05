@@ -162,6 +162,28 @@ impl Reporter {
         }
     }
 
+    pub fn include_sources(
+        &mut self,
+        graph: &ModuleGraph<'_>,
+        sources: impl Iterator<Item = usize>,
+    ) {
+        if self.events.is_none() && self.callback.is_none() {
+            return;
+        }
+        for i in sources {
+            self.modules.entry(i).or_insert_with(|| {
+                let path = graph.units[i].path.clone();
+                State {
+                    report_timing: self.callback.is_some() && path.len() > 1,
+                    path,
+                    cached: false,
+                    checked: false,
+                    completed: None,
+                }
+            });
+        }
+    }
+
     pub fn reused(&mut self, index: usize, _: Duration) {
         if let Some(state) = self.modules.get_mut(&index) {
             state.cached = true;

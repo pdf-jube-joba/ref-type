@@ -12,7 +12,9 @@ pub(crate) struct DiskCache {
 impl DiskCache {
     pub fn new(directory: PathBuf) -> Self {
         Self {
-            store: crate::artifact_store::ArtifactStore::new(directory.join("typed-units-v1")),
+            store: crate::artifact_store::ArtifactStore::new(
+                directory.join(crate::artifact_store::TYPED_CACHE_DIRECTORY),
+            ),
         }
     }
     pub fn store(&self) -> &crate::artifact_store::ArtifactStore {

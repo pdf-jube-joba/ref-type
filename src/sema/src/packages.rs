@@ -17,6 +17,40 @@ fn hash(value: &impl Serialize) -> Fingerprint {
     fingerprint(&postcard::to_allocvec(value).expect("unit input serialization"))
 }
 
+fn resolved_demand(
+    graph: &ModuleGraph<'_>,
+    domain: &BTreeSet<usize>,
+    targets: &BTreeSet<usize>,
+) -> Paths {
+    let mut resolver = resolve::Session::default();
+    for &index in domain {
+        resolver.reserve_root(&graph.roots[index]);
+    }
+    for &index in domain {
+        let root = &graph.roots[index];
+        let selected: Paths = targets
+            .iter()
+            .map(|&i| &graph.units[i].path)
+            .filter(|path| path[0] == root.name.0)
+            .cloned()
+            .collect();
+        if !selected.is_empty() && resolver.append_selected(root, Some(&selected)).is_err() {
+            return Paths::new();
+        }
+    }
+    resolver
+        .resolved_source_paths()
+        .filter_map(|path| {
+            (1..=path.len()).rev().find_map(|n| {
+                graph
+                    .indices
+                    .get(&path[..n])
+                    .map(|&i| graph.units[i].path.clone())
+            })
+        })
+        .collect()
+}
+
 struct Inputs<'a> {
     graph: &'a ModuleGraph<'a>,
     context: Fingerprint,
@@ -46,7 +80,12 @@ impl Inputs<'_> {
         let mut bodies = Vec::new();
         for path in coverage {
             let unit = &self.graph.units[*self.graph.indices.get(path)?];
-            bodies.push((path, unit.local_key));
+            bodies.push((
+                path,
+                unit.local_key,
+                unit.module.span,
+                &unit.module.header_source,
+            ));
         }
         Some(hash(&(self.context, owner, bodies)))
     }
@@ -99,6 +138,8 @@ impl Run<'_, '_> {
                                 .expect("source module")
                         })
                         .collect();
+                    self.progress
+                        .include_sources(graph, selected.iter().map(|&i| steps[i]));
                     self.progress
                         .begin_batch(&steps, start, steps.len(), &selected);
                 }
@@ -158,12 +199,23 @@ impl Run<'_, '_> {
                 if !matches(&manifest) {
                     return None;
                 }
-                let artifact = Arc::new(PackageArtifact {
-                    resolver: store.read_object(manifest.resolver.as_ref()?).ok()?,
-                    environment: store.read_object(manifest.environment.as_ref()?).ok()?,
-                });
+                let artifact = Self::load_artifact(store, &manifest)?;
                 Some(MemoryUnit { manifest, artifact })
             })
+    }
+
+    fn load_artifact(
+        store: &ArtifactStore,
+        manifest: &StoreManifest,
+    ) -> Option<Arc<PackageArtifact>> {
+        Some(Arc::new(PackageArtifact {
+            resolver: store
+                .read_scope_object(manifest, ObjectKind::Resolver)
+                .ok()?,
+            environment: store
+                .read_scope_object(manifest, ObjectKind::Environment)
+                .ok()?,
+        }))
     }
 
     fn restore(
@@ -264,34 +316,24 @@ impl Run<'_, '_> {
             )
             .map_err(|e| e.to_string())
             .and_then(|artifact| {
-                if let Some(disk) = &self.db.disk {
-                    write(
-                        disk.store(),
-                        owner,
-                        family,
+                let mut unit = MemoryUnit {
+                    manifest: StoreManifest {
+                        key: owner,
+                        input: family,
                         validity,
                         coverage,
                         edges,
-                        &artifact,
-                    )
-                    .map_err(|e| e.to_string())
+                        ..Default::default()
+                    },
+                    artifact: Arc::new(artifact),
+                };
+                if let Some(disk) = &self.db.disk {
+                    unit.publish(disk.store(), None)
+                        .map_err(|e| e.to_string())?;
                 } else {
-                    self.db.units.insert(
-                        owner,
-                        MemoryUnit {
-                            manifest: StoreManifest {
-                                key: owner,
-                                input: family,
-                                validity,
-                                coverage,
-                                edges,
-                                ..Default::default()
-                            },
-                            artifact: Arc::new(artifact),
-                        },
-                    );
-                    Ok(())
+                    self.db.units.insert(owner, unit);
                 }
+                Ok(())
             });
         match result {
             Ok(()) => {
@@ -362,7 +404,7 @@ impl Run<'_, '_> {
                 }
             } else if !resumed {
                 if !force && self.store_units {
-                    self.check_branches(root, &paths, false, &mut boundary)?;
+                    self.check_branches(root, &paths, branches::Purpose::Build, &mut boundary)?;
                 } else {
                     let shared: Paths = graph
                         .units
@@ -470,27 +512,31 @@ impl Run<'_, '_> {
     }
 }
 
-fn write(
-    store: &ArtifactStore,
-    owner: Fingerprint,
-    family: Fingerprint,
-    validity: Fingerprint,
-    coverage: Vec<Vec<String>>,
-    edges: Vec<(Vec<String>, Vec<String>)>,
-    artifact: &PackageArtifact,
-) -> Result<(), crate::error::CacheError> {
-    let resolver = store.write_object(ObjectKind::Resolver, &artifact.resolver)?;
-    let environment = store.write_object(ObjectKind::Environment, &artifact.environment)?;
-    store.publish(&StoreManifest {
-        key: owner,
-        input: family,
-        validity,
-        coverage,
-        edges,
-        resolver: Some(resolver),
-        environment: Some(environment),
-        ..Default::default()
-    })
+impl MemoryUnit {
+    fn publish(
+        &mut self,
+        store: &ArtifactStore,
+        base: Option<(&StoreManifest, &PackageArtifact)>,
+    ) -> Result<(), crate::error::CacheError> {
+        let mut manifest = self.manifest.clone();
+        let mut bases = Vec::new();
+        manifest.resolver = Some(store.write_scope_object(
+            ObjectKind::Resolver,
+            &self.artifact.resolver,
+            base.map(|(m, a)| (m, a.resolver.as_slice())),
+            &mut bases,
+        )?);
+        manifest.environment = Some(store.write_scope_object(
+            ObjectKind::Environment,
+            &self.artifact.environment,
+            base.map(|(m, a)| (m, a.environment.as_slice())),
+            &mut bases,
+        )?);
+        manifest.scope_bases = bases;
+        store.publish(&manifest)?;
+        self.manifest = manifest;
+        Ok(())
+    }
 }
 
 #[path = "packages/branches.rs"]
@@ -545,7 +591,8 @@ impl Database {
             .collect();
         let root = graph.roots.first()?;
         let mut boundary = run.checker.artifact_boundary();
-        run.check_branches(root, &paths, true, &mut boundary).ok()?;
+        run.check_branches(root, &paths, branches::Purpose::Standalone, &mut boundary)
+            .ok()?;
         let modules = run.results(requested.iter().copied());
         run.db.stats.session = run.checker.session_statistics();
         Some(Arc::new(SemanticResult {
@@ -567,7 +614,7 @@ impl Database {
         progress: &mut crate::progress::Reporter,
     ) -> Arc<SemanticResult> {
         let schema = hash(&(
-            b"checked-closure-v1",
+            b"checked-closure-v2",
             env!("REF_SEMA_REVISION"),
             &options.configuration,
         ));
@@ -612,6 +659,7 @@ impl Database {
             db: self,
         };
         let mut contexts = Vec::new();
+        let mut source_contexts = Vec::new();
         let mut build_keys = Vec::new();
         let mut closures: Vec<BTreeSet<usize>> = Vec::new();
         for package in packages {
@@ -620,6 +668,26 @@ impl Database {
                 .iter()
                 .map(|(name, id)| (name, build_keys[id.0]))
                 .collect();
+            let headers = graph
+                .units
+                .iter()
+                .filter(|u| u.path[0] == package.name)
+                .map(|u| {
+                    (
+                        &u.path,
+                        &u.module.parameters,
+                        &u.module.source,
+                        &u.module.header_source,
+                    )
+                })
+                .collect::<Vec<_>>();
+            source_contexts.push(hash(&(
+                schema,
+                &package.instance,
+                &package.manifest.text,
+                headers,
+                &dependencies,
+            )));
             run.inputs.context =
                 hash(&(schema, package_headers[package.name.as_str()], dependencies));
             contexts.push(run.inputs.context);
@@ -679,31 +747,58 @@ impl Database {
                     .collect();
                 let mut roots = Vec::new();
                 let mut imported = BTreeMap::new();
+                let demand = std::cell::OnceCell::new();
+                let force = options.force || options.collect_statistics || options.force_local;
                 for &i in &domain {
+                    let package = &packages[i];
                     let root = &graph.roots[i];
+                    if selected_packages.contains(package.name.as_str())
+                        || options.force
+                        || options.collect_statistics
+                        || !run.store_units
+                    {
+                        roots.push(root);
+                        continue;
+                    }
                     let all: Paths = graph
                         .indices
                         .keys()
-                        .filter(|p| p[0] == root.name.0)
+                        .filter(|p| p[0] == package.name)
                         .cloned()
                         .collect();
-                    if roots.is_empty()
-                        && !selected_packages.contains(packages[i].name.as_str())
-                        && !options.force
-                        && !options.collect_statistics
-                        && all.iter().any(|p| requested.contains(&graph.indices[p]))
-                    {
-                        run.inputs.context = contexts[i];
-                        run.inputs.namespace = hash(&(b"package", &packages[i].instance));
-                        if run.restore(run.inputs.namespace, &all, true, None) {
-                            run.verified.retain(|p| {
-                                p[0] != packages[i].name || requested.contains(&graph.indices[p])
-                            });
-                            imported.insert(&packages[i].name, build_keys[i]);
-                            continue;
+                    let mut needed: Paths = all
+                        .iter()
+                        .filter(|p| requested.contains(&graph.indices[*p]))
+                        .cloned()
+                        .collect();
+                    run.inputs.context = contexts[i];
+                    run.inputs.namespace = hash(&(b"package", &package.instance));
+                    if !needed.is_empty() && run.restore(run.inputs.namespace, &all, true, None) {
+                        run.verified
+                            .retain(|p| p[0] != package.name || needed.contains(p));
+                        imported.insert(&package.name, (build_keys[i], None));
+                    } else {
+                        needed.extend(
+                            demand
+                                .get_or_init(|| resolved_demand(graph, &domain, targets))
+                                .iter()
+                                .filter(|path| path[0] == package.name)
+                                .cloned(),
+                        );
+                        run.inputs.context = source_contexts[i];
+                        let mut boundary = run.checker.artifact_boundary();
+                        if needed.is_empty() {
+                            run.check(root, &needed)?;
+                        } else {
+                            run.check_branches(
+                                root,
+                                &needed,
+                                branches::Purpose::Dependency,
+                                &mut boundary,
+                            )?;
                         }
+                        imported.insert(&package.name, (build_keys[i], Some(needed)));
                     }
-                    roots.push(root);
                 }
                 run.inputs.context = hash(&(
                     schema,
@@ -728,7 +823,7 @@ impl Database {
                     _ => hash(&(b"projection", instances)),
                 };
                 let mut base = run.checker.artifact_boundary();
-                if roots.len() == 1 {
+                if roots.len() == 1 && imported.values().all(|(_, partial)| partial.is_none()) {
                     let i = packages
                         .iter()
                         .position(|p| p.name == roots[0].name.0)
@@ -736,7 +831,6 @@ impl Database {
                     run.inputs.context = contexts[i];
                 }
                 let owner = hash(&(run.family(), &shared));
-                let force = options.force || options.collect_statistics || options.force_local;
                 run.dependencies(&roots, shared, &mut base, owner, force)?;
                 for root in roots {
                     let paths: Paths = targets

@@ -1,6 +1,7 @@
 //! Portable package identities shared by the resolver and checking workspace.
 use super::*;
 use artifact::{Error, Identity, Relocate, Relocation};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type ArtifactOwner = [u8; 32];
@@ -227,7 +228,7 @@ impl PackageArtifact {
         }
         let (header, _): (ArtifactHeader, _) =
             postcard::take_from_bytes(&self.resolver).map_err(error)?;
-        if header.version != 5 {
+        if header.version != 6 {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         Ok(header)
@@ -239,6 +240,22 @@ impl PackageArtifact {
     pub fn matches_unit(&self, identity: ArtifactOwner, validity: ArtifactOwner) -> bool {
         self.header()
             .is_ok_and(|header| header.owner == validity && header.input == identity)
+    }
+
+    fn wire_layout(&self) -> artifact::Result<BTreeMap<(String, Reference), Identity>> {
+        let mut resolver: ResolverObject = postcard::from_bytes(&self.resolver).map_err(error)?;
+        let workspace: crate::elaborator::exports::Export =
+            postcard::from_bytes(&self.environment).map_err(error)?;
+        identity::restore_expression_references(
+            &workspace.graph,
+            resolver.input,
+            &mut resolver.references,
+        )?;
+        Ok(resolver
+            .references
+            .into_iter()
+            .map(|(id, reference)| ((id.space().to_owned(), reference), id))
+            .collect())
     }
 
     pub fn dependencies(&self) -> artifact::Result<Vec<ArtifactOwner>> {
@@ -262,6 +279,8 @@ struct ResolverObject {
     owner: ArtifactOwner,
     input: ArtifactOwner,
     dependencies: Vec<ArtifactOwner>,
+    join_only: bool,
+    environment_digest: [u8; 32],
     pending: bool,
     supplies_catalog: bool,
     completed_steps: usize,
@@ -304,6 +323,33 @@ impl PackageChecker {
         self.export_package_state(validity, owner, retain_catalog, boundary, catalog)
     }
 
+    pub fn export_verified_scope(
+        &self,
+        owner: ArtifactOwner,
+        validity: ArtifactOwner,
+        boundary: &ArtifactBoundary,
+        catalog: &mut ArtifactCatalog,
+        base: Option<&PackageArtifact>,
+    ) -> artifact::Result<PackageArtifact> {
+        self.complete_prefix()
+            .ok_or_else(|| Error("scope contains unchecked declarations".into()))?;
+        State {
+            resolution: &self.resolution,
+            workspace: &self.workspace,
+            steps: self.steps,
+            pending: self.pending,
+            completed: &self.completed,
+        }
+        .encode(
+            validity,
+            owner,
+            true,
+            boundary,
+            catalog,
+            ArtifactForm::SourceScope(base),
+        )
+    }
+
     #[cfg(test)]
     fn export_artifact(
         &self,
@@ -342,7 +388,14 @@ impl PackageChecker {
             pending: self.pending,
             completed: &self.completed,
         }
-        .encode(owner, input, retain_catalog, boundary, catalog)
+        .encode(
+            owner,
+            input,
+            retain_catalog,
+            boundary,
+            catalog,
+            ArtifactForm::Package,
+        )
     }
 
     /// Validate and publish all three environments together. A failed import
@@ -489,8 +542,14 @@ impl PackageChecker {
         let decoding = crate::profiling::Phase::start("artifact.decode");
         let mut resolver: ResolverObject =
             postcard::from_bytes(&package.resolver).map_err(error)?;
-        if resolver.version != 5 {
+        if resolver.version != 6 {
             return Err(Error("unsupported resolver artifact version".into()));
+        }
+        if Sha256::digest(&package.environment)[..] != resolver.environment_digest {
+            return Err(Error("typed environment digest mismatch".into()));
+        }
+        if resolver.join_only && !resolved {
+            return Err(Error("source scope requires fresh resolution".into()));
         }
         if retain_catalog && !resolver.supplies_catalog {
             return Err(Error(
@@ -663,6 +722,11 @@ pub(super) struct State<'a> {
     pub(super) completed: &'a BTreeSet<usize>,
 }
 
+enum ArtifactForm<'a> {
+    Package,
+    SourceScope(Option<&'a PackageArtifact>),
+}
+
 impl State<'_> {
     pub(super) fn export_package_state(
         &self,
@@ -671,7 +735,7 @@ impl State<'_> {
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
-        self.encode(owner, input, true, boundary, catalog)
+        self.encode(owner, input, true, boundary, catalog, ArtifactForm::Package)
     }
 
     fn encode(
@@ -681,7 +745,9 @@ impl State<'_> {
         retain_catalog: bool,
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
+        form: ArtifactForm<'_>,
     ) -> artifact::Result<PackageArtifact> {
+        let join_only = matches!(form, ArtifactForm::SourceScope(_));
         if catalog.contains(&owner) {
             return Err(Error("package already exported".into()));
         }
@@ -739,6 +805,9 @@ impl State<'_> {
             },
         )?;
         drop(workspace_phase);
+        if join_only {
+            resolver.retain_join_sites();
+        }
         let mut inventory = Relocation::collecting();
         resolver.relocate(&mut inventory)?;
         workspace.relocate(&mut inventory)?;
@@ -806,9 +875,30 @@ impl State<'_> {
         }
         drop(identities);
         let mut next: BTreeMap<String, u64> = BTreeMap::new();
-        for (identity, _) in &references {
+        let base = match form {
+            ArtifactForm::Package => None,
+            ArtifactForm::SourceScope(base) => base,
+        };
+        let layout = base
+            .filter(|a| a.resolver.len() + a.environment.len() >= 16 * 1024)
+            .map(PackageArtifact::wire_layout)
+            .transpose()?
+            .unwrap_or_default();
+        for id in layout.values() {
+            let ordinal = match id {
+                Identity::Scalar { value, .. } => *value,
+                Identity::Pair { index, .. } => u64::from(*index),
+            };
+            let entry = next.entry(id.space().into()).or_insert(2);
+            *entry = (*entry).max(ordinal.saturating_add(1));
+        }
+        for (identity, reference) in &references {
             if matches!(identity, Identity::Scalar{space,..} if matches!(space.as_str(), "inductive"|"datatype"|"parameter"))
             {
+                continue;
+            }
+            if let Some(inherited) = layout.get(&(identity.space().into(), *reference)) {
+                relocation.insert_identity(identity.clone(), inherited.clone())?;
                 continue;
             }
             let index = next.entry(identity.space().into()).or_insert(2);
@@ -866,9 +956,14 @@ impl State<'_> {
         drop(relocation);
         header.sort_by(|(a, _), (b, _)| a.cmp(b));
         let serialization_phase = crate::profiling::Phase::start("artifact.serialize");
+        let environment = artifact::canonical::to_vec_detailed(&workspace, MAX_PACKAGE_BYTES)
+            .map_err(|error| Error(format!("workspace artifact serialization: {error}")))?;
+        drop(workspace);
         let resolver_bytes = artifact::canonical::to_vec_detailed(
             &ResolverObject {
-                version: 5,
+                version: 6,
+                join_only,
+                environment_digest: Sha256::digest(&environment).into(),
                 supplies_catalog: retain_catalog,
                 owner,
                 input,
@@ -889,9 +984,6 @@ impl State<'_> {
             MAX_PACKAGE_BYTES,
         )
         .map_err(|error| Error(format!("resolver artifact serialization: {error}")))?;
-        let environment = artifact::canonical::to_vec_detailed(&workspace, MAX_PACKAGE_BYTES)
-            .map_err(|error| Error(format!("workspace artifact serialization: {error}")))?;
-        drop(workspace);
         drop(serialization_phase);
         if !self.pending && retain_catalog {
             // Validate the delta before publication. Cloning the catalog copies
