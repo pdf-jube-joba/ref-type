@@ -1,5 +1,5 @@
 use super::*;
-use sema::artifact_store::StoreManifest;
+use sema::artifact_store::{StoreManifest, UnitRole};
 
 fn manifests(root: &Path) -> Vec<(PathBuf, StoreManifest)> {
     let mut records = Vec::new();
@@ -31,7 +31,7 @@ fn copy_tree(source: &Path, destination: &Path) {
 }
 
 #[test]
-fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
+fn interrupted_provider_build_recovers_modules_before_certifying_consumers() {
     use std::os::unix::fs::OpenOptionsExt;
 
     let fixture = FixtureDirectory::new();
@@ -59,10 +59,9 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
         "A/src/Sibling.ref",
         r"\definition id[P: \Prop][p: P]: P := p;",
     );
-    fixture.write(
-        "A/src/Unchecked.ref",
-        r"\definition invalid: \Prop := \Set;",
-    );
+    let valid = r"\definition id[P: \Prop][p: P]: P := p;";
+    let invalid = r"\definition invalid: \Prop := \Set;";
+    fixture.write("A/src/Unchecked.ref", valid);
     for (package, alias, actual) in [("B", "First", "a"), ("D", "Second", "b")] {
         fixture.write(
             &format!("{package}/ref.toml"),
@@ -102,13 +101,19 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     };
     let (cold, cold_report) = run("B", "reference");
     assert!(cold.status.success(), "{}", output_details(&cold));
-    let store = Path::new("typed-units-v4/artifacts");
+    let store = Path::new("typed-units-v5/artifacts");
     let reference = fixture.0.join("reference").join(store);
     let records = manifests(&reference);
     let relative = records
         .iter()
-        .find(|(_, record)| record.coverage.iter().any(|p| p == &["B", "Prelude"]))
-        .expect("consumer dependency projection has a lookup")
+        .find(|(_, record)| {
+            record.role == UnitRole::CheckedScope
+                && record
+                    .coverage
+                    .iter()
+                    .any(|p| p == &["A", "Outer", "Family", "Inner"])
+        })
+        .expect("the final provider scope has a lookup")
         .0
         .strip_prefix(&reference)
         .unwrap();
@@ -153,7 +158,7 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
             Err(e) => {
                 let _ = unsafe { libc::kill(parent.id() as i32, libc::SIGINT) };
                 let _ = parent.wait();
-                panic!("worker did not reach consumer lookup: {e}");
+                panic!("worker did not reach provider scope lookup: {e}");
             }
         }
     };
@@ -164,36 +169,60 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
 
     let saved = manifests(&fixture.0.join("resume").join(store));
     assert!(
+        saved.iter().all(
+            |(_, r)| r.role == UnitRole::CheckedScope && r.coverage.iter().all(|p| p[0] == "A")
+        )
+    );
+    assert!(
         saved
             .iter()
-            .all(|(_, r)| r.coverage.iter().all(|p| p[0] == "A"))
+            .any(|(_, r)| r.coverage.iter().any(|p| p == &["A", "Sibling"]))
     );
-    assert!(saved.iter().any(|(_, r)| {
-        r.coverage
-            .iter()
-            .any(|p| p == &["A", "Outer", "Family", "Inner"])
-    }));
+    let assert_blocked = |cache: &str| {
+        let (rejected, report) = run("B", cache);
+        assert!(!rejected.status.success(), "{}", output_details(&rejected));
+        assert!(
+            report["checked_modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p[0] != "B")
+        );
+        assert_eq!(report["checking"]["package_writes"], 0);
+        assert_eq!(report["checking"]["package_hits"], 0);
+        rejected.stderr
+    };
+    fixture.write("A/src/Unchecked.ref", invalid);
+    let failure = assert_blocked("broken-cold");
+    assert_eq!(assert_blocked("resume"), failure);
+    assert_eq!(assert_blocked("reference"), failure);
+    fixture.write("A/src/Unchecked.ref", r"\definition syntax_error := ;");
+    assert_eq!(assert_blocked("reference"), assert_blocked("syntax-cold"));
+    fixture.write("A/src/Unchecked.ref", valid);
 
     let (warm, report) = run("B", "resume");
     assert!(warm.status.success(), "{}", output_details(&warm));
     assert_eq!(warm.stdout, cold.stdout);
     assert_eq!(report["verified_modules"], cold_report["verified_modules"]);
-    let assert_generic_import = |r: &serde_json::Value| {
-        assert!(r["checking"]["scope_hits"].as_u64().unwrap() >= 2, "{r}");
-        assert!(r["storage"]["environment_read_bytes"].as_u64().unwrap() > 0);
-        assert_eq!(r["checking"]["scope_fallbacks"], 0);
-        assert_eq!(r["checking"]["package_hits"], 0);
-        assert_eq!(r["checking"]["package_writes"], 0);
-        assert!(
-            r["checked_modules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|p| p[0] != "A"),
-            "{r}"
-        );
-    };
-    assert_generic_import(&report);
+    assert_eq!(report["checking"]["package_writes"], 1);
+    assert!(report["checking"]["scope_hits"].as_u64().unwrap() > 0);
+    assert!(
+        !report["checked_modules"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["A", "Sibling"]))
+    );
+    let certificates: Vec<_> = manifests(&fixture.0.join("resume").join(store))
+        .into_iter()
+        .filter(|(_, r)| r.role == UnitRole::Package)
+        .collect();
+    assert_eq!(certificates.len(), 1);
+    assert!(
+        certificates[0]
+            .1
+            .coverage
+            .contains(&vec!["A".into(), "Unchecked".into()])
+    );
     let (second, second_report) = run("D", "resume");
     let (second_cold, fresh_report) = run("D", "second-cold");
     assert!(second.status.success(), "{}", output_details(&second));
@@ -202,10 +231,18 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
         second_report["verified_modules"],
         fresh_report["verified_modules"]
     );
-    assert_generic_import(&second_report);
+    assert_eq!(second_report["checking"]["package_hits"], 1);
+    assert_eq!(second_report["checking"]["package_writes"], 0);
+    assert!(
+        second_report["checked_modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p[0] != "A")
+    );
 
-    let orphan = fixture.0.join("orphan/typed-units-v4");
-    let original = fixture.0.join("reference/typed-units-v4");
+    let orphan = fixture.0.join("orphan/typed-units-v5");
+    let original = fixture.0.join("reference/typed-units-v5");
     copy_tree(&original.join("objects"), &orphan.join("objects"));
     for (path, _) in &records {
         let pending = orphan
@@ -252,8 +289,8 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
         &fixture.0.join("A"),
         &["--cache-dir", fixture.0.join("resume").to_str().unwrap()],
     );
-    assert!(!package.status.success());
-    assert_eq!(report["checking"]["package_writes"], 0);
+    assert!(package.status.success(), "{}", output_details(&package));
+    assert_eq!(report["checking"]["package_hits"], 1);
 }
 
 #[test]
@@ -324,7 +361,7 @@ fn edits_to_an_external_childs_declaration_scope_match_focused_and_whole_checks(
         );
         assert_eq!(report["checking"]["package_writes"], 0);
         assert!(
-            report["checking"]["scope_hits"].as_u64().unwrap() > 0,
+            report["checking"]["package_hits"].as_u64().unwrap() > 0,
             "{case}: {report}"
         );
         assert!(

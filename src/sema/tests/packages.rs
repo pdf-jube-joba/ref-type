@@ -23,7 +23,7 @@ impl Drop for Cache {
 }
 
 fn cache_files(cache: &Cache, category: &str) -> Vec<PathBuf> {
-    let mut pending = vec![cache.0.join("typed-units-v4").join(category)];
+    let mut pending = vec![cache.0.join("typed-units-v5").join(category)];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -398,10 +398,12 @@ fn forced_local_check_restores_dependencies_and_partial_queries_remain_partial()
     let mut partial = Database::with_cache(&partial_cache.0);
     let selected =
         partial.module_with_options(&broken, &["app".into(), "Main".into()], &Default::default());
-    assert!(selected.is_success(), "{selected:?}");
+    assert!(!selected.is_success());
+    assert_eq!(partial.stats().package_writes, 0);
     let mut full = Database::with_cache(&partial_cache.0);
     let failed = full.check(&broken);
     assert!(!failed.is_success());
+    assert_eq!(failed.diagnostics, selected.diagnostics);
     assert!(
         failed
             .modules
@@ -525,7 +527,17 @@ fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
                 .replace("id[x: @S.Two]: @S.Two := x", "id[q: @S.Two]: @S.Two := q"),
         );
         let mut resumed = Database::with_cache(&cache.0);
-        let result = resumed.check(&edited);
+        let checkpoint_interval = (name == "Right").then_some(std::time::Duration::ZERO);
+        let result = resumed.check_with_options(
+            &edited,
+            &CheckOptions {
+                checkpoint_interval,
+                ..Default::default()
+            },
+        );
+        if checkpoint_interval.is_some() {
+            assert!(resumed.stats().checkpoint_writes > 0);
+        }
         assert_eq!(result, clean(&edited), "{name}");
         assert_eq!(
             resumed.stats().checked_modules,
@@ -685,7 +697,8 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
     assert!(full_prefixes().is_subset(&cold));
     let mut warm = Database::with_cache(&cache.0);
     assert_eq!(check(&mut warm, &edited, "Left"), expected);
-    assert_eq!(warm.stats().checked_modules, 1);
+    assert_eq!(warm.stats().checked_steps, 0);
+    assert!(warm.stats().scope_hits > 0);
     assert_eq!(
         check(&mut warm, &edited, "Right"),
         check(&mut Database::new(), &edited, "Right")
@@ -819,7 +832,7 @@ fn expanded_editing_scope_restores_a_verified_subset() {
 }
 
 #[test]
-fn focused_consumer_imports_a_complete_dependency_at_partial_coverage() {
+fn focused_consumer_reports_the_complete_certified_dependency() {
     let cache = Cache::new();
     let snapshot = sibling_project();
     let mut base = SourceSnapshot::new("/virtual/base");
@@ -839,7 +852,7 @@ fn focused_consumer_imports_a_complete_dependency_at_partial_coverage() {
     assert_eq!(warm.stats().package_hits, 1);
     assert!(warm.stats().checked_steps < cold.stats().checked_steps);
     assert!(
-        !actual
+        actual
             .modules
             .iter()
             .any(|m| m.path == ["base", "Core", "Identity"])
@@ -855,7 +868,7 @@ fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
     let mut seed = Database::with_cache(&cache.0);
     let expected = seed.module(&source, &path);
     assert!(expected.is_success());
-    let store = ArtifactStore::new(cache.0.join("typed-units-v4"));
+    let store = ArtifactStore::new(cache.0.join("typed-units-v5"));
     let mut changed = 0;
     for path in cache_files(&cache, "artifacts") {
         let bytes = fs::read(path).unwrap();
@@ -935,11 +948,11 @@ fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
     };
     let partial = db.module_with_options(&workspace, &path, &only);
     assert!(partial.is_success(), "{partial:?}");
-    assert_eq!(db.stats().package_writes, 0);
+    assert_eq!(db.stats().package_writes, 1);
     let build = db.module_with_options(&workspace, &path, &Default::default());
     assert!(build.is_success(), "{build:?}");
     assert!(build.modules.iter().all(|m| m.path[0] != "broken"));
-    assert_eq!(db.stats().package_writes, 2);
+    assert_eq!(db.stats().package_writes, 1);
     let mut reopened = Database::with_cache(&cache.0);
     assert_eq!(
         reopened.module_with_options(&workspace, &path, &Default::default()),
@@ -972,5 +985,35 @@ fn undeclared_dependency_only_rejects_the_affected_scope() {
                 .contains("undeclared package dependency missing")
         }));
         assert!(!db.check(&source).is_success());
+    }
+}
+
+#[test]
+fn only_a_package_manifest_can_supply_a_prerequisite() {
+    use sema::artifact_store::{ArtifactStore, StoreManifest, UnitRole};
+
+    let cache = Cache::new();
+    let snapshot = sibling_project();
+    let path = ["app".into(), "Left".into()];
+    let expected = Database::with_cache(&cache.0).module(&snapshot, &path);
+    assert!(expected.is_success(), "{expected:?}");
+    let root = cache.0.join("typed-units-v5");
+    let store = ArtifactStore::new(root);
+    let mut certificate = cache_files(&cache, "artifacts")
+        .into_iter()
+        .find_map(|file| {
+            let bytes = fs::read(file).unwrap();
+            let manifest: StoreManifest = sema::artifact_store::deserialize(&bytes[40..]).unwrap();
+            (manifest.role == UnitRole::Package).then_some(manifest)
+        })
+        .unwrap();
+    for role in [UnitRole::BuildProgress, UnitRole::CheckedScope] {
+        certificate.role = role;
+        store.publish(&certificate).unwrap();
+        let mut rebuilt = Database::with_cache(&cache.0);
+        assert_eq!(rebuilt.module(&snapshot, &path), expected);
+        assert_eq!(rebuilt.stats().package_hits, 0);
+        assert_eq!(rebuilt.stats().package_writes, 1);
+        assert!(rebuilt.stats().scope_hits > 0);
     }
 }

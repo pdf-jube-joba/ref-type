@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifact_store::{ArtifactStore, ObjectKind, StoreManifest};
+use crate::artifact_store::{ArtifactStore, ObjectKind, StoreManifest, UnitRole};
 use elaboration::{
     ArtifactBoundary, ArtifactCatalog, PackageArtifact, PackageChecker, PackageProgress,
 };
@@ -15,6 +15,106 @@ type Paths = BTreeSet<Vec<String>>;
 
 fn hash(value: &impl Serialize) -> Fingerprint {
     fingerprint(&postcard::to_allocvec(value).expect("unit input serialization"))
+}
+
+struct PackageJob {
+    index: usize,
+    reset: bool,
+    imports: Vec<usize>,
+    provider: bool,
+    build: bool,
+}
+
+pub(super) struct Plan {
+    jobs: Vec<PackageJob>,
+}
+
+impl Plan {
+    pub(super) fn new(
+        packages: &[project::package_loader::PackageInfo],
+        graph: &ModuleGraph<'_>,
+        targets: &BTreeSet<usize>,
+        complete: bool,
+    ) -> Self {
+        let names: BTreeSet<_> = targets.iter().map(|&i| &graph.units[i].path[0]).collect();
+        let targets: BTreeSet<_> = packages
+            .iter()
+            .filter(|p| names.contains(&p.name))
+            .map(|p| p.id.0)
+            .collect();
+        let mut dependencies: Vec<BTreeSet<usize>> = Vec::new();
+        for package in packages {
+            let mut closure = BTreeSet::new();
+            for id in &package.dependencies {
+                closure.insert(id.0);
+                closure.extend(&dependencies[id.0]);
+            }
+            dependencies.push(closure);
+        }
+        let providers: BTreeSet<_> = targets
+            .iter()
+            .flat_map(|&i| dependencies[i].iter().copied())
+            .collect();
+        let mut active = BTreeSet::new();
+        let mut jobs = Vec::new();
+        for &index in targets.union(&providers) {
+            let required = &dependencies[index];
+            let reset = !active.is_subset(required);
+            if reset {
+                active.clear();
+            }
+            let imports = required.difference(&active).copied().collect();
+            active.clone_from(required);
+            active.insert(index);
+            let provider = providers.contains(&index);
+            jobs.push(PackageJob {
+                index,
+                reset,
+                imports,
+                provider,
+                build: complete || provider,
+            });
+        }
+        Self { jobs }
+    }
+
+    pub(super) fn coverage(
+        &self,
+        packages: &[project::package_loader::PackageInfo],
+        graph: &ModuleGraph<'_>,
+        targets: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let mut selected = graph.closure(targets.iter().copied());
+        let full: BTreeSet<_> = self
+            .jobs
+            .iter()
+            .filter(|job| job.build)
+            .map(|job| &packages[job.index].name)
+            .collect();
+        selected.extend(
+            graph
+                .units
+                .iter()
+                .enumerate()
+                .filter_map(|(i, u)| full.contains(&u.path[0]).then_some(i)),
+        );
+        selected
+    }
+}
+
+fn build_error(package: &str, detail: impl std::fmt::Display) -> Diagnostic {
+    Diagnostic {
+        cause: diagnostics::DiagnosticData::new("package.certification").with("package", package),
+        message: format!("Cannot certify package {package}: {detail}"),
+        location: None,
+        goals: Vec::new(),
+    }
+}
+
+impl From<elaboration::Diagnostic> for Diagnostic {
+    fn from(error: elaboration::Diagnostic) -> Self {
+        diagnostic(&error)
+    }
 }
 
 struct Inputs<'a> {
@@ -54,6 +154,33 @@ impl Inputs<'_> {
             ));
         }
         Some(hash(&(self.context, owner, bodies)))
+    }
+}
+
+struct Checkpoint {
+    key: Fingerprint,
+    interval: std::time::Duration,
+    last: std::time::Instant,
+}
+
+impl Checkpoint {
+    fn due(&self) -> bool {
+        self.last.elapsed() >= self.interval
+    }
+
+    fn save(
+        &mut self,
+        run: &mut Run<'_, '_>,
+        boundary: &ArtifactBoundary,
+        coverage: Paths,
+    ) -> Result<(), String> {
+        let mut unit = run.encode(self.key, boundary, coverage, UnitRole::BuildProgress)?;
+        run.publish(&mut unit)?;
+        run.db.stats.checkpoint_writes += 1;
+        run.progress
+            .checkpoint_saved(run.checker.complete_prefix().expect("verified boundary"));
+        self.last = std::time::Instant::now();
+        Ok(())
     }
 }
 
@@ -152,17 +279,18 @@ impl Run<'_, '_> {
         owner: Fingerprint,
         required: &Paths,
         family: Fingerprint,
-        complete: bool,
+        role: UnitRole,
     ) -> Option<MemoryUnit> {
         let matches = |manifest: &StoreManifest| {
-            manifest.input == family
+            manifest.role == role
+                && manifest.input == family
                 && manifest.results.is_empty()
                 && manifest.graph.is_empty()
                 && manifest.checkpoint.is_none()
                 && required
                     .iter()
                     .all(|p| manifest.coverage.binary_search(p).is_ok())
-                && (!complete || manifest.coverage.len() == required.len())
+                && (role != UnitRole::Package || manifest.coverage.len() == required.len())
                 && self
                     .inputs
                     .receipt(owner, &manifest.coverage, &manifest.edges)
@@ -204,32 +332,30 @@ impl Run<'_, '_> {
         required: &Paths,
         complete: bool,
         boundary: Option<&mut ArtifactBoundary>,
-    ) -> bool {
+    ) -> Option<MemoryUnit> {
         let family = if complete { owner } else { self.family() };
-        let saved = self.read_unit(owner, required, family, complete);
-        let Some(MemoryUnit { manifest, artifact }) = saved else {
-            return false;
+        let role = if complete {
+            UnitRole::Package
+        } else {
+            UnitRole::BuildProgress
         };
+        let unit = self.read_unit(owner, required, family, role)?;
+        let MemoryUnit { manifest, artifact } = &unit;
         if !artifact.matches_unit(self.inputs.namespace, manifest.validity) {
-            return false;
+            return None;
         }
         self.progress.phase(ProgressPhase::Restoring);
-        if let Err(error) = self.checker.import_verified_unit(
-            &artifact,
-            &mut self.catalog,
-            complete,
-            boundary,
-            |id| self.snapshot.source(&id.0).cloned(),
-            |p| {
-                let unit = &self.inputs.graph.units[*self.inputs.graph.indices.get(p)?];
-                Some((unit.module.clone(), unit.opening.clone()))
-            },
-        ) {
+        if let Err(error) = self.import(artifact, complete, boundary) {
             if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
                 eprintln!("unit import {:?}: {error}", manifest.coverage);
             }
-            return false;
+            return None;
         }
+        self.report_import(manifest);
+        Some(unit)
+    }
+
+    fn report_import(&mut self, manifest: &StoreManifest) {
         for path in &manifest.coverage {
             self.progress
                 .reused(self.inputs.graph.indices[path], std::time::Duration::ZERO);
@@ -237,11 +363,31 @@ impl Run<'_, '_> {
         self.db.stats.restored_modules += manifest.coverage.len();
         self.db.stats.reused_modules += manifest.coverage.len();
         self.db.stats.environment_hits += 1;
-        if complete {
+        if manifest.role == UnitRole::Package {
             self.db.stats.package_hits += 1;
         }
-        self.verified.extend(manifest.coverage);
-        true
+        self.verified.extend(manifest.coverage.iter().cloned());
+    }
+
+    fn import(
+        &mut self,
+        artifact: &PackageArtifact,
+        complete: bool,
+        boundary: Option<&mut ArtifactBoundary>,
+    ) -> Result<(), String> {
+        self.checker
+            .import_verified_unit(
+                artifact,
+                &mut self.catalog,
+                complete,
+                boundary,
+                |id| self.snapshot.source(&id.0).cloned(),
+                |p| {
+                    let unit = &self.inputs.graph.units[*self.inputs.graph.indices.get(p)?];
+                    Some((unit.module.clone(), unit.opening.clone()))
+                },
+            )
+            .map_err(|error| error.to_string())
     }
 
     fn edges(&self, coverage: &Paths) -> Vec<(Vec<String>, Vec<String>)> {
@@ -266,23 +412,24 @@ impl Run<'_, '_> {
         edges.into_iter().collect()
     }
 
-    fn save(
+    fn encode(
         &mut self,
         owner: Fingerprint,
         boundary: &ArtifactBoundary,
         coverage: Paths,
-        complete: bool,
-    ) {
-        if !self.store_units {
-            return;
+        role: UnitRole,
+    ) -> Result<MemoryUnit, String> {
+        let complete = role == UnitRole::Package;
+        if !coverage.is_subset(&self.verified) {
+            return Err("unverified modules in artifact coverage".into());
         }
         let edges = self.edges(&coverage);
         let coverage: Vec<_> = coverage.into_iter().collect();
-        let Some(validity) = self.inputs.receipt(owner, &coverage, &edges) else {
-            return;
-        };
-        let family = if complete { owner } else { self.family() };
-        let result = self
+        let validity = self
+            .inputs
+            .receipt(owner, &coverage, &edges)
+            .ok_or("unknown checked source path")?;
+        let artifact = self
             .checker
             .export_verified_unit(
                 self.inputs.namespace,
@@ -291,42 +438,36 @@ impl Run<'_, '_> {
                 boundary,
                 &mut self.catalog,
             )
-            .map_err(|e| e.to_string())
-            .and_then(|artifact| {
-                let mut unit = MemoryUnit {
-                    manifest: StoreManifest {
-                        key: owner,
-                        input: family,
-                        validity,
-                        coverage,
-                        edges,
-                        ..Default::default()
-                    },
-                    artifact: Arc::new(artifact),
-                };
-                if let Some(disk) = &self.db.disk {
-                    unit.publish(disk.store(), None)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.db.units.insert(owner, unit);
+            .map_err(|e| e.to_string())?;
+        Ok(MemoryUnit {
+            manifest: StoreManifest {
+                role,
+                key: owner,
+                input: if complete { owner } else { self.family() },
+                validity,
+                coverage,
+                edges,
+                ..Default::default()
+            },
+            artifact: Arc::new(artifact),
+        })
+    }
+
+    fn publish(&mut self, unit: &mut MemoryUnit) -> Result<(), String> {
+        if self.store_units {
+            if let Some(disk) = &self.db.disk {
+                if let Err(e) = unit.publish(disk.store(), None) {
+                    self.db.stats.cache_write_failures += 1;
+                    self.progress.storage_failed(e.to_string());
+                    return Err(e.to_string());
                 }
-                Ok(())
-            });
-        match result {
-            Ok(()) => {
-                self.db.stats.environment_writes += 1;
-                if complete {
-                    self.db.stats.package_writes += 1;
-                }
+            } else {
+                self.db.units.insert(unit.manifest.key, unit.clone());
             }
-            Err(error) => {
-                self.db.stats.cache_write_failures += 1;
-                self.progress.storage_failed(error.clone());
-                if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
-                    eprintln!("unit export: {error}");
-                }
-            }
+            self.db.stats.environment_writes += 1;
+            self.db.stats.package_writes += usize::from(unit.manifest.role == UnitRole::Package);
         }
+        Ok(())
     }
 
     fn build(
@@ -334,7 +475,9 @@ impl Run<'_, '_> {
         root: &syntax::Module,
         package: &project::package_loader::PackageInfo,
         force: bool,
-    ) -> Result<(), elaboration::Diagnostic> {
+        provider: bool,
+        input: Fingerprint,
+    ) -> Result<MemoryUnit, Diagnostic> {
         let graph = self.inputs.graph;
         let paths: Paths = graph
             .units
@@ -344,18 +487,45 @@ impl Run<'_, '_> {
             .collect();
         let owner = hash(&(b"package", &package.instance));
         self.inputs.namespace = owner;
-        if force || !self.restore(owner, &paths, true, None) {
-            let mut boundary = self.checker.artifact_boundary();
-            let key = hash(&(b"build-progress", owner));
-            let prior = self.verified.clone();
-            let resumed = !force
-                && self.db.disk.is_some()
-                && self.restore(key, &Paths::new(), false, Some(&mut boundary));
-            if resumed {
-                self.db.stats.checkpoint_hits += 1;
-            }
-            if let Some(interval) = self.checkpoint_interval.filter(|_| self.db.disk.is_some()) {
-                let mut last = std::time::Instant::now();
+        if !force
+            && self.store_units
+            && let Some(unit) = self.restore(owner, &paths, true, None)
+        {
+            return Ok(unit);
+        }
+        let upstream = if provider {
+            Some((
+                self.checker
+                    .checkpoint()
+                    .map_err(|e| build_error(&package.name, e))?,
+                self.catalog.clone(),
+            ))
+        } else {
+            None
+        };
+        let mut boundary = self.checker.artifact_boundary();
+        let key = hash(&(b"build-progress", owner, input));
+        let prior = self.verified.clone();
+        let resumed = !force
+            && self.db.disk.is_some()
+            && self
+                .restore(key, &Paths::new(), false, Some(&mut boundary))
+                .is_some();
+        if resumed {
+            self.db.stats.checkpoint_hits += 1;
+        }
+        let mut checkpoint = self
+            .checkpoint_interval
+            .filter(|_| self.db.disk.is_some())
+            .map(|interval| Checkpoint {
+                key,
+                interval,
+                last: std::time::Instant::now(),
+            });
+        if !resumed && !force && self.store_units {
+            self.check_branches(root, &paths, false, &mut boundary, checkpoint.as_mut())?;
+        } else {
+            if let Some(checkpoint) = &mut checkpoint {
                 for path in graph
                     .units
                     .iter()
@@ -366,41 +536,45 @@ impl Run<'_, '_> {
                         continue;
                     }
                     self.check(root, &Paths::from([path.clone()]))?;
-                    if last.elapsed() >= interval {
+                    if checkpoint.due() {
                         let coverage = self.verified.difference(&prior).cloned().collect();
-                        let writes = self.db.stats.environment_writes;
-                        self.save(key, &boundary, coverage, false);
-                        if self.db.stats.environment_writes > writes {
-                            self.db.stats.checkpoint_writes += 1;
-                            self.progress.checkpoint_saved(
-                                self.checker.complete_prefix().expect("verified boundary"),
-                            );
-                        }
-                        last = std::time::Instant::now();
+                        checkpoint
+                            .save(self, &boundary, coverage)
+                            .map_err(|e| build_error(&package.name, e))?;
                     }
                 }
             } else if !resumed {
-                if !force && self.store_units {
-                    self.check_branches(root, &paths, branches::Purpose::Build, &mut boundary)?;
-                } else {
-                    let shared: Paths = graph
-                        .units
-                        .iter()
-                        .filter(|unit| unit.path[0] == package.name)
-                        .flat_map(|unit| &unit.dependencies)
-                        .map(|&index| &graph.units[index].path)
-                        .filter(|path| path[0] == package.name)
-                        .cloned()
-                        .collect();
-                    if !shared.is_empty() && shared != paths {
-                        self.check(root, &shared)?;
-                    }
+                let shared: Paths = graph
+                    .units
+                    .iter()
+                    .filter(|unit| unit.path[0] == package.name)
+                    .flat_map(|unit| &unit.dependencies)
+                    .map(|&index| &graph.units[index].path)
+                    .filter(|path| path[0] == package.name)
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() && shared != paths {
+                    self.check(root, &shared)?;
                 }
             }
             self.check(root, &paths)?;
-            self.save(owner, &boundary, paths.clone(), true);
         }
-        Ok(())
+        let mut certificate = self
+            .encode(owner, &boundary, paths, UnitRole::Package)
+            .map_err(|e| build_error(&package.name, e))?;
+        if let Some((baseline, catalog)) = upstream {
+            self.checker =
+                PackageChecker::restore(&baseline, |id| self.snapshot.source(&id.0).cloned())
+                    .ok_or_else(|| {
+                        build_error(&package.name, "cannot reconstruct prerequisite environment")
+                    })?;
+            self.catalog = catalog;
+            self.import(&certificate.artifact, true, None)
+                .map_err(|e| build_error(&package.name, e))?;
+        }
+        self.publish(&mut certificate)
+            .map_err(|e| build_error(&package.name, e))?;
+        Ok(certificate)
     }
 
     fn results(&self, paths: impl Iterator<Item = usize>) -> BTreeMap<usize, ModuleResult> {
@@ -429,63 +603,6 @@ impl Run<'_, '_> {
             .collect();
         collect_analysis(self.checker.analysis(), graph, &mut results);
         results
-    }
-    fn dependencies(
-        &mut self,
-        roots: &[&syntax::Module],
-        selected: Paths,
-        base: &mut ArtifactBoundary,
-        owner: Fingerprint,
-        force: bool,
-    ) -> Result<(), elaboration::Diagnostic> {
-        if !force && self.restore(owner, &selected, false, Some(base)) {
-            return Ok(());
-        }
-        let prior = self.verified.clone();
-        if !force && !selected.is_empty() {
-            let family = self.family();
-            let mut candidates = match &self.db.disk {
-                Some(disk) => disk.store().list_matching(&family).unwrap_or_default(),
-                None => self
-                    .db
-                    .units
-                    .values()
-                    .filter(|u| u.manifest.input == family)
-                    .map(|u| u.manifest.clone())
-                    .collect(),
-            };
-            candidates.retain(|m| {
-                m.key != owner
-                    && !m.coverage.is_empty()
-                    && m.coverage.iter().all(|path| selected.contains(path))
-            });
-            candidates.sort_by_key(|m| std::cmp::Reverse(m.coverage.len()));
-            for candidate in candidates {
-                if self.restore(
-                    candidate.key,
-                    &candidate.coverage.into_iter().collect(),
-                    false,
-                    Some(base),
-                ) {
-                    break;
-                }
-            }
-        }
-        for root in roots {
-            let paths = selected
-                .iter()
-                .filter(|p| p[0] == root.name.0)
-                .cloned()
-                .collect();
-            self.check(root, &paths)?;
-        }
-        self.save(
-            owner,
-            base,
-            self.verified.difference(&prior).cloned().collect(),
-            false,
-        );
-        Ok(())
     }
 }
 
@@ -568,7 +685,7 @@ impl Database {
             .collect();
         let root = graph.roots.first()?;
         let mut boundary = run.checker.artifact_boundary();
-        run.check_branches(root, &paths, branches::Purpose::Standalone, &mut boundary)
+        run.check_branches(root, &paths, true, &mut boundary, None)
             .ok()?;
         let modules = run.results(requested.iter().copied());
         run.db.stats.session = run.checker.session_statistics();
@@ -583,15 +700,14 @@ impl Database {
         snapshot: &SourceSnapshot,
         options: &CheckOptions,
         graph: &ModuleGraph<'_>,
-        targets: &BTreeSet<usize>,
         requested: &BTreeSet<usize>,
         packages: &[project::package_loader::PackageInfo],
+        plan: &Plan,
         local: &BTreeSet<String>,
-        complete: bool,
         progress: &mut crate::progress::Reporter,
     ) -> Arc<SemanticResult> {
         let schema = hash(&(
-            b"ordered-checked-closure-v4",
+            b"certified-package-inputs-v5",
             env!("REF_SEMA_REVISION"),
             &options.configuration,
         ));
@@ -636,35 +752,13 @@ impl Database {
             db: self,
         };
         let mut contexts = Vec::new();
-        let mut source_contexts = Vec::new();
         let mut build_keys = Vec::new();
-        let mut closures: Vec<BTreeSet<usize>> = Vec::new();
         for package in packages {
             let dependencies: BTreeMap<_, _> = package
                 .named_dependencies
                 .iter()
                 .map(|(name, id)| (name, build_keys[id.0]))
                 .collect();
-            let headers = graph
-                .units
-                .iter()
-                .filter(|u| u.path[0] == package.name)
-                .map(|u| {
-                    (
-                        &u.path,
-                        &u.module.parameters,
-                        &u.module.source,
-                        &u.module.header_source,
-                    )
-                })
-                .collect::<Vec<_>>();
-            source_contexts.push(hash(&(
-                schema,
-                &package.instance,
-                &package.manifest.text,
-                headers,
-                &dependencies,
-            )));
             run.inputs.context =
                 hash(&(schema, package_headers[package.name.as_str()], dependencies));
             contexts.push(run.inputs.context);
@@ -679,142 +773,62 @@ impl Database {
                     .validity(hash(&(b"package", &package.instance)), &paths)
                     .unwrap(),
             );
-            let mut closure = BTreeSet::from([package.id.0]);
-            for id in &package.dependencies {
-                closure.extend(&closures[id.0]);
-            }
-            closures.push(closure);
         }
         let mut earlier = BTreeMap::new();
         let result = (|| {
-            if complete {
-                let mut active = BTreeSet::new();
-                for (index, closure) in closures.iter().enumerate() {
-                    if !requested.contains(&graph.indices[&vec![packages[index].name.clone()]]) {
-                        continue;
-                    }
-                    if !active.is_subset(closure) {
-                        earlier.extend(run.results(run.verified.iter().map(|p| graph.indices[p])));
-                        run.checker = PackageChecker::default();
-                        run.catalog = ArtifactCatalog::default();
-                        run.verified.clear();
-                        active.clear();
-                    }
-                    let missing: Vec<_> = closure.difference(&active).copied().collect();
-                    for i in missing {
-                        run.inputs.context = contexts[i];
-                        let package = &packages[i];
-                        let force = i == index
-                            && (options.force
-                                || options.collect_statistics
-                                || (options.force_local && local.contains(&package.name)));
-                        run.build(&graph.roots[i], package, force)?;
-                        active.insert(i);
+            let last_import: BTreeMap<_, _> = plan
+                .jobs
+                .iter()
+                .flat_map(|job| job.imports.iter().map(move |&i| (i, job.index)))
+                .collect();
+            let mut certificates: BTreeMap<usize, MemoryUnit> = BTreeMap::new();
+            for job in &plan.jobs {
+                if job.reset {
+                    earlier.extend(run.results(run.verified.iter().map(|p| graph.indices[p])));
+                    run.checker = PackageChecker::default();
+                    run.catalog = ArtifactCatalog::default();
+                    run.verified.clear();
+                }
+                for &i in &job.imports {
+                    let unit = &certificates[&i];
+                    run.import(&unit.artifact, true, None)
+                        .map_err(|e| build_error(&packages[i].name, e))?;
+                    run.report_import(&unit.manifest);
+                    if last_import[&i] == job.index {
+                        certificates.remove(&i);
                     }
                 }
-            } else if !targets.is_empty() {
-                let selected_packages: BTreeSet<_> = targets
-                    .iter()
-                    .map(|&i| graph.units[i].path[0].as_str())
-                    .collect();
-                let domain: BTreeSet<usize> = packages
-                    .iter()
-                    .filter(|p| selected_packages.contains(p.name.as_str()))
-                    .flat_map(|p| closures[p.id.0].iter().copied())
-                    .collect();
-                let mut roots = Vec::new();
-                let mut imported = BTreeMap::new();
-                let force = options.force || options.collect_statistics || options.force_local;
-                for &i in &domain {
-                    let package = &packages[i];
-                    let root = &graph.roots[i];
-                    if selected_packages.contains(package.name.as_str())
-                        || options.force
-                        || options.collect_statistics
-                        || !run.store_units
-                    {
-                        roots.push(root);
-                        continue;
+                let index = job.index;
+                run.inputs.context = contexts[index];
+                let package = &packages[index];
+                let root = &graph.roots[index];
+                let force = options.force
+                    || options.collect_statistics
+                    || (options.force_local && local.contains(&package.name));
+                if job.build {
+                    let unit = run.build(root, package, force, job.provider, build_keys[index])?;
+                    if last_import.contains_key(&index) {
+                        certificates.insert(index, unit);
                     }
-                    let all: Paths = graph
-                        .indices
-                        .keys()
+                } else {
+                    run.inputs.namespace = hash(&(b"package", &package.instance));
+                    let paths = requested
+                        .iter()
+                        .map(|&i| &graph.units[i].path)
                         .filter(|p| p[0] == package.name)
                         .cloned()
                         .collect();
-                    let needed: Paths = all
-                        .iter()
-                        .filter(|p| requested.contains(&graph.indices[*p]))
-                        .cloned()
-                        .collect();
-                    run.inputs.context = contexts[i];
-                    run.inputs.namespace = hash(&(b"package", &package.instance));
-                    if !needed.is_empty() && run.restore(run.inputs.namespace, &all, true, None) {
-                        run.verified
-                            .retain(|p| p[0] != package.name || needed.contains(p));
-                        imported.insert(&package.name, (build_keys[i], None));
-                    } else {
-                        run.inputs.context = source_contexts[i];
-                        let mut boundary = run.checker.artifact_boundary();
-                        if needed.is_empty() {
-                            run.check(root, &needed)?;
-                        } else {
-                            run.check_branches(
-                                root,
-                                &needed,
-                                branches::Purpose::Dependency,
-                                &mut boundary,
-                            )?;
-                        }
-                        imported.insert(&package.name, (build_keys[i], Some(needed)));
-                    }
-                }
-                run.inputs.context = hash(&(
-                    schema,
-                    domain
-                        .iter()
-                        .map(|&i| package_headers[packages[i].name.as_str()])
-                        .collect::<Vec<_>>(),
-                    &imported,
-                ));
-                let shared: Paths = requested
-                    .difference(targets)
-                    .filter(|&&i| !run.verified.contains(&graph.units[i].path))
-                    .map(|&i| graph.units[i].path.clone())
-                    .collect();
-                let instances: Vec<_> = domain
-                    .iter()
-                    .filter(|&&i| !imported.contains_key(&packages[i].name))
-                    .map(|&i| &packages[i].instance)
-                    .collect();
-                run.inputs.namespace = match instances.as_slice() {
-                    [single] => hash(&(b"package", single)),
-                    _ => hash(&(b"projection", instances)),
-                };
-                let mut base = run.checker.artifact_boundary();
-                if roots.len() == 1 && imported.values().all(|(_, partial)| partial.is_none()) {
-                    let i = packages
-                        .iter()
-                        .position(|p| p.name == roots[0].name.0)
-                        .expect("root package");
-                    run.inputs.context = contexts[i];
-                }
-                let owner = hash(&(run.family(), &shared));
-                run.dependencies(&roots, shared, &mut base, owner, force)?;
-                for root in roots {
-                    let paths: Paths = targets
-                        .iter()
-                        .filter(|&&i| graph.units[i].path[0] == root.name.0)
-                        .map(|&i| graph.units[i].path.clone())
-                        .collect();
-                    if !paths.is_empty() {
+                    if force || !run.store_units {
                         run.check(root, &paths)?;
+                    } else {
+                        let mut boundary = run.checker.artifact_boundary();
+                        run.check_branches(root, &paths, false, &mut boundary, None)?;
                     }
                 }
             }
-            Ok::<_, elaboration::Diagnostic>(())
+            Ok::<_, Diagnostic>(())
         })();
-        let diagnostics = result.err().map(|e| diagnostic(&e)).into_iter().collect();
+        let diagnostics = result.err().into_iter().collect();
         earlier.extend(
             run.results(
                 requested

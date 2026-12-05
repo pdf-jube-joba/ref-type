@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub const TYPED_CACHE_DIRECTORY: &str = "typed-units-v4";
+pub const TYPED_CACHE_DIRECTORY: &str = "typed-units-v5";
 pub const DEFAULT_CACHE_BUDGET: u64 = u64::MAX;
 const MAX_SCOPE_BASES: usize = 4;
 const MAX_DICTIONARY_BYTES: usize = 8 * 1024 * 1024;
@@ -49,8 +49,18 @@ pub struct ObjectRef {
     pub stored_bytes: u64,
     pub decoded_bytes: u64,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnitRole {
+    #[default]
+    Other,
+    Package,
+    CheckedScope,
+    BuildProgress,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreManifest {
+    pub role: UnitRole,
     pub key: Fingerprint,
     pub validity: Fingerprint,
     pub input: Fingerprint,

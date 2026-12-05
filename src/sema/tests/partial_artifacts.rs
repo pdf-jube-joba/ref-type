@@ -54,7 +54,7 @@ fn overlapping_projections_verify_the_union_before_building_a_package() {
         let combined =
             union.module_with_options(&snapshot, &["base".into()], &CheckOptions::default());
         assert!(combined.is_success(), "{combined:?}");
-        assert!(union.stats().checked_modules > 0);
+        assert!(union.stats().scope_hits > 0);
         assert_eq!(union.stats().package_writes, 1);
         let mut consumer = Database::with_cache(&cache.0);
         let result = consumer.check(&snapshot);
@@ -119,7 +119,7 @@ fn changed_macro_order_in_provider_rejects_unchanged_consumer_and_generic_child(
     assert!(seed.stats().scope_writes >= 2);
     let mut reopened = Database::with_cache(&cache.0);
     assert_eq!(initial, reopened.module(&snapshot, &path));
-    assert!(reopened.stats().scope_hits > 0);
+    assert_eq!(reopened.stats().package_hits, 1);
     let reordered = snapshot.with_file(filename, parent(second, first));
     let mut warm = Database::with_cache(&cache.0);
     let rejected = warm.module(&reordered, &path);
@@ -166,7 +166,7 @@ fn a_transitive_package_edit_invalidates_the_generic_provider() {
     assert_eq!(seed.stats().scope_fallbacks, 0);
     let mut warm = Database::with_cache(&cache.0);
     assert_eq!(initial, warm.module(&source, &path));
-    assert!(warm.stats().scope_hits >= 2);
+    assert_eq!(warm.stats().package_hits, 2);
     let changed = source.with_file(filename, definitions.replace(":= Two::a;", ":= Two::b;"));
     let rejected = Database::with_cache(&cache.0).module(&changed, &path);
     let fresh = Cache::new();

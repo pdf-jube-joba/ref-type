@@ -337,26 +337,11 @@ impl Database {
             .enumerate()
             .filter_map(|(index, unit)| select(unit).then_some(index))
             .collect();
-        let requested = if complete && package_input {
-            let mut packages: BTreeSet<_> = package_info
-                .iter()
-                .filter(|p| targets.contains(&graph.indices[&vec![p.name.clone()]]))
-                .map(|p| p.id.0)
-                .collect();
-            for p in package_info.iter().rev() {
-                if packages.contains(&p.id.0) {
-                    packages.extend(p.dependencies.iter().map(|id| id.0));
-                }
-            }
-            let names: BTreeSet<_> = packages.iter().map(|&i| &package_info[i].name).collect();
-            graph
-                .units
-                .iter()
-                .enumerate()
-                .filter_map(|(i, u)| names.contains(&u.path[0]).then_some(i))
-                .collect()
-        } else {
-            graph.closure(targets.iter().copied())
+        let plan =
+            package_input.then(|| packages::Plan::new(&package_info, &graph, &targets, complete));
+        let requested = match &plan {
+            Some(plan) => plan.coverage(&package_info, &graph, &targets),
+            None => graph.closure(targets.iter().copied()),
         };
         let invalid: BTreeSet<_> = graph
             .units
@@ -409,7 +394,7 @@ impl Database {
                 diagnostics,
             });
         }
-        if package_input {
+        if let Some(plan) = plan {
             if !diagnostics.is_empty() {
                 return Arc::new(SemanticResult {
                     modules: vec![],
@@ -420,11 +405,10 @@ impl Database {
                 snapshot,
                 options,
                 &graph,
-                &targets,
                 &requested,
                 &package_info,
+                &plan,
                 &local_packages,
-                complete,
                 &mut progress,
             );
             progress.finish(result.is_success());

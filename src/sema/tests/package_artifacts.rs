@@ -73,7 +73,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
     result
 }
 fn records(directory: &Path) -> BTreeMap<String, StoreManifest> {
-    let directory = directory.join("typed-units-v4");
+    let directory = directory.join("typed-units-v5");
     let store = ArtifactStore::new(&directory);
     let mut records: BTreeMap<String, StoreManifest> = BTreeMap::new();
     for path in files(&directory.join("artifacts")) {
@@ -155,7 +155,7 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     drop(seed);
     let packages = records(&cache);
     assert_eq!(packages.len(), 4);
-    let store = ArtifactStore::new(cache.join("typed-units-v4"));
+    let store = ArtifactStore::new(cache.join("typed-units-v5"));
     for mut manifest in packages.into_values() {
         manifest.environment = None;
         manifest.resolver = None;
@@ -168,7 +168,7 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     assert!(warm.cache_store_stats().environment_read_bytes > 0);
     assert_eq!(warm.stats().package_writes, 4);
     drop(warm);
-    for object in files(&cache.join("typed-units-v4/objects")) {
+    for object in files(&cache.join("typed-units-v5/objects")) {
         fs::remove_file(object).unwrap();
     }
     let mut missing = Database::with_cache(&cache);
@@ -276,7 +276,7 @@ fn independently_built_processes_publish_identical_results() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let objects = files(&cache.join("typed-units-v4/objects"))
+        let objects = files(&cache.join("typed-units-v5/objects"))
             .into_iter()
             .filter_map(|path| {
                 let bytes = fs::read(&path).unwrap();
