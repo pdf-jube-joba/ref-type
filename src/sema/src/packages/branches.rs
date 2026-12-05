@@ -194,15 +194,20 @@ impl Run<'_, '_> {
             members
         };
         let family = hash(&(b"checked-package-scopes", self.inputs.namespace));
-        let cones: BTreeSet<_> = paths.iter().map(closure).collect();
-        let mut cones: Vec<_> = cones
-            .into_iter()
+        let mut seen = BTreeSet::new();
+        let cones: Vec<_> = self
+            .inputs
+            .graph
+            .units
+            .iter()
+            .filter(|unit| paths.contains(&unit.path))
+            .map(|unit| closure(&unit.path))
+            .filter(|cone| seen.insert(cone.clone()))
             .map(|cone| {
                 let owner = hash(&(family, &cone));
                 (cone, owner)
             })
             .collect();
-        cones.sort_by_key(|(cone, _)| cone.len());
         let lookup = |run: &Self, owner, cone: &Paths| {
             let unit = run.read_unit(owner, cone, family, UnitRole::CheckedScope)?;
             (unit
@@ -232,8 +237,15 @@ impl Run<'_, '_> {
                 units.join(self, root, cone)?;
                 let prior = self.verified.clone();
                 if let Err(e) = self.check(root, cone) {
+                    let result = if units.entries.is_empty() {
+                        Err(e)
+                    } else {
+                        *boundary = self.reset(base, standalone)?;
+                        units.join(self, root, &all)?;
+                        self.check(root, paths)
+                    };
                     self.report_cone_hits(&units.reused, &checked);
-                    return Ok(Err(e));
+                    return Ok(result);
                 }
                 checked.extend(self.verified.difference(&prior).cloned());
                 let coverage = self.verified.difference(&base.verified).cloned().collect();
@@ -275,8 +287,8 @@ impl Run<'_, '_> {
                 };
                 if let Some(disk) = &self.db.disk {
                     if let Err(e) = unit.publish(disk.store(), dictionary) {
-                        self.db.stats.cache_write_failures += 1;
-                        self.progress.storage_failed(e.to_string());
+                        self.storage_failure(e.to_string());
+                        return Err(e.to_string());
                     } else {
                         self.db.stats.environment_writes += 1;
                         self.db.stats.scope_writes += 1;
@@ -299,7 +311,7 @@ impl Run<'_, '_> {
                     if let Err(e) = self.check(root, &coverage) {
                         return Ok(Err(e));
                     }
-                    checkpoint.save(self, boundary, coverage)?;
+                    checkpoint.save(self, boundary, coverage);
                 }
             }
         }

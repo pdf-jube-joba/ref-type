@@ -11,7 +11,10 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::{CommandExt, ExitStatusExt},
+        unix::{
+            fs::DirBuilderExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -150,7 +153,7 @@ impl Workspace {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match fs::create_dir(&directory) {
+            match fs::DirBuilder::new().mode(0o700).create(&directory) {
                 Ok(()) => return Ok(Self { directory }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -505,7 +508,7 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
         }
     };
     crate::save_input_snapshot(args, &snapshot)?;
-    let workspace = Workspace::new(&cache)?;
+    let workspace = Workspace::new(&std::env::temp_dir())?;
     let paths = if args.module.is_some() {
         match database.module_paths(&snapshot) {
             Ok(paths) => paths,
@@ -571,7 +574,19 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
     if let Some(budget) = args.cache_budget_mib {
         session_store.set_budget(budget.saturating_mul(1024 * 1024));
     }
-    let session_token = session_store.session_token()?;
+    let mut storage = sema::artifact_store::CacheStoreStats::default();
+    let session_token = if args.no_cache {
+        None
+    } else {
+        session_store
+            .session_token()
+            .map_err(|error| {
+                storage.save_failures += 1;
+                storage.last_save_error = Some(error.to_string());
+                eprintln!("Checking without a cache: {error}");
+            })
+            .ok()
+    };
     let label = module
         .as_ref()
         .map_or_else(|| "project".to_owned(), |path| path.join("."));
@@ -586,7 +601,6 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
     let mut incomplete = None;
     let mut verification_reused = false;
     let mut checking = sema::QueryStats::default();
-    let mut storage = sema::artifact_store::CacheStoreStats::default();
     let mut completed = BTreeSet::new();
     let mut verified_modules = Vec::new();
     let mut checked_modules = BTreeSet::new();
@@ -600,7 +614,7 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
         request.worker = Some(workspace.directory.clone());
         request.worker_progress = display.enabled();
         request.full_check = false;
-        request.no_cache = args.no_cache;
+        request.no_cache = session_token.is_none();
         request.clear_cache = false;
         request.progress_tty = false;
         request.cache_dir = Some(worker_cache.clone());
@@ -618,7 +632,10 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
             .arg("--worker")
             .arg(workspace.path("request.json"))
             .env_remove("REF_TYPE_PROFILE_PROGRESS")
-            .env("REF_TYPE_CACHE_SESSION", &session_token);
+            .env_remove("REF_TYPE_CACHE_SESSION");
+        if let Some(token) = &session_token {
+            command.env("REF_TYPE_CACHE_SESSION", token);
+        }
         if !args.no_progress {
             display.message(&format!("checking {label}"));
         }
@@ -635,7 +652,7 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
             Ok(outcome) => outcome,
             Err(error) => {
                 if fresh
-                    && !args.no_cache
+                    && session_token.is_some()
                     && let Err(save) = workspace.publish(
                         &cache,
                         args.cache_budget_mib
@@ -758,7 +775,7 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
         }
         bail!("Sources changed during checking. Run again to check the current sources.");
     }
-    if fresh && !args.no_cache {
+    if fresh && session_token.is_some() {
         match workspace.publish(
             &cache,
             args.cache_budget_mib
@@ -771,14 +788,6 @@ pub fn run(args: &Args, display: &mut progress::Display) -> anyhow::Result<repor
                 eprintln!("Skipped cache publication: {error:#}");
             }
         }
-    }
-    if storage.save_failures > 0
-        || storage_errors > 0
-        || checking.cache_write_failures > 0
-        || checking.checkpoint_skips > 0
-    {
-        success = false;
-        incomplete = Some(report::Outcome::StorageFailure);
     }
     progress::receive(&ProgressEvent::Finished { success });
     crate::PROGRESS.with_borrow_mut(|events| events.extend(timings.into_values()));

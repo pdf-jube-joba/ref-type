@@ -108,10 +108,7 @@ fn interrupted_provider_build_recovers_modules_before_certifying_consumers() {
         .iter()
         .find(|(_, record)| {
             record.role == UnitRole::CheckedScope
-                && record
-                    .coverage
-                    .iter()
-                    .any(|p| p == &["A", "Outer", "Family", "Inner"])
+                && record.coverage.iter().any(|p| p == &["A", "Unchecked"])
         })
         .expect("the final provider scope has a lookup")
         .0
@@ -423,4 +420,93 @@ fn restored_dependency_projection_rebinds_unchecked_child_imports() {
     );
     assert_eq!(reused["verified_modules"], fresh["verified_modules"]);
     assert!(reused["storage"]["environment_imports"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn prerequisite_queries_and_failure_diagnostics_follow_the_requested_scope() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("A/ref.toml", "[package]\nname='A'");
+    fixture.write(
+        "B/ref.toml",
+        "[package]\nname='B'\n[dependencies]\nA={path='../A'}",
+    );
+    fixture.write(
+        "A/src/root.ref",
+        r"\module Before {} \module Zed; \module Middle; \module Alpha;",
+    );
+    fixture.write("A/src/Zed.ref", r"\infer \Set;");
+    fixture.write(
+        "A/src/Middle.ref",
+        r"\definition id[P: \Prop][p: P]: P := p; \infer id;",
+    );
+    fixture.write("A/src/Alpha.ref", r"\infer \Set;");
+    fixture.write(
+        "B/src/root.ref",
+        r"\module Proof { \import { A.Middle[] \as M }; \infer @M.id; }",
+    );
+    let run = |uncached| {
+        let mut args = vec![
+            "--module",
+            "B.Proof",
+            "--module-only",
+            "--checkpoint-seconds",
+            "0",
+            "--diagnostics",
+            "compact",
+        ];
+        if uncached {
+            args.push("--no-cache");
+        }
+        fixture.check_with_report(&fixture.0.join("B"), &args)
+    };
+    let (cold, accepted) = run(false);
+    assert!(cold.status.success(), "{}", output_details(&cold));
+    assert_eq!(accepted["verified_modules"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        String::from_utf8(cold.stdout.clone())
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    for uncached in [false, true] {
+        let (out, report) = run(uncached);
+        assert!(out.status.success(), "{}", output_details(&out));
+        assert_eq!(out.stdout, cold.stdout);
+        assert_eq!(report["verified_modules"], accepted["verified_modules"]);
+    }
+    let blocked = fixture.write("unavailable-cache", "regular file");
+    for args in [vec![], vec!["--no-cache"]] {
+        let mut options = vec![
+            "--module",
+            "B.Proof",
+            "--module-only",
+            "--cache-dir",
+            blocked.to_str().unwrap(),
+        ];
+        options.extend(&args);
+        let (out, report) = fixture.check_with_report(&fixture.0.join("B"), &options);
+        assert!(out.status.success(), "{}", output_details(&out));
+        assert_eq!(out.stdout, cold.stdout);
+        assert_eq!(report["verified_modules"], accepted["verified_modules"]);
+        assert_eq!(report["checking"]["package_writes"], 0);
+        assert_eq!(
+            report["storage"]["save_failures"].as_u64().unwrap() > 0,
+            args.is_empty()
+        );
+    }
+    fixture.write("A/src/Zed.ref", r"\definition zed: \Prop := \Prop;");
+    fixture.write("A/src/Alpha.ref", r"\definition alpha: \Set := \Set(1);");
+    let (rejected, first) = run(false);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Zed.ref"));
+    assert_eq!(first["checking"]["package_writes"], 0);
+    for uncached in [false, true] {
+        let (out, report) = run(uncached);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stderr, rejected.stderr);
+        assert_eq!(report["verified_modules"], first["verified_modules"]);
+        assert_eq!(report["checking"]["checkpoint_hits"], u64::from(!uncached));
+        assert_eq!(report["checking"]["package_writes"], 0);
+    }
 }

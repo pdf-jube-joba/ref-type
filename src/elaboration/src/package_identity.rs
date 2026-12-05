@@ -123,8 +123,8 @@ pub(super) fn labels(
     let mut owners: BTreeSet<_> = workspace
         .raw
         .kernel_definitions
-        .iter()
-        .map(|(raw, _)| raw.module.0)
+        .keys()
+        .map(|raw| raw.module.0)
         .collect();
     for id in identities {
         if let Identity::Scalar { space, value } = id

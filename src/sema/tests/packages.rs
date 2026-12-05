@@ -116,7 +116,7 @@ fn workspace_checks_and_forces_all_members_while_reusing_external_dependencies()
         ),
         result
     );
-    assert_eq!(forced.stats().package_hits, 2);
+    assert_eq!(forced.stats().package_hits, 1);
     assert_eq!(forced.stats().checked_modules, 4);
     let broken = workspace.with_file(
         "/virtual/other/src/root.ref",

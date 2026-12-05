@@ -446,12 +446,6 @@ fn run_path(args: &Args, display: &mut progress::Display) -> anyhow::Result<repo
     report.checking = stats.clone();
     report.storage = database.cache_store_stats();
     report.verified_modules = verified_modules;
-    if report.storage.save_failures > 0
-        || stats.cache_write_failures > 0
-        || stats.checkpoint_skips > 0
-    {
-        report.outcome = report::Outcome::StorageFailure;
-    }
     Ok(report)
 }
 

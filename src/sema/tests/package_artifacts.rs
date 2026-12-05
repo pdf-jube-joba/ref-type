@@ -203,6 +203,14 @@ fn different_consumers_and_unrelated_dependencies_preserve_artifact_keys() {
     }
     assert!(database.stats().package_hits >= 3, "{:?}", database.stats());
     assert!(database.cache_store_stats().environment_read_bytes > 0);
+
+    let separate = fixture.0.join("extra-first");
+    assert_eq!(Database::with_cache(&separate).check(&changed), result);
+    let right = SourceSnapshot::read(fixture.0.join("right")).unwrap();
+    let mut isolated = Database::with_cache(&separate);
+    assert_eq!(isolated.check(&right), independent_result(&right));
+    assert_eq!(isolated.stats().checked_steps, 0);
+    assert_eq!(isolated.stats().package_hits, 2);
 }
 
 #[test]

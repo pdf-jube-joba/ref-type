@@ -340,7 +340,7 @@ impl Database {
         let plan =
             package_input.then(|| packages::Plan::new(&package_info, &graph, &targets, complete));
         let requested = match &plan {
-            Some(plan) => plan.coverage(&package_info, &graph, &targets),
+            Some(plan) => plan.coverage(&package_info, &graph),
             None => graph.closure(targets.iter().copied()),
         };
         let invalid: BTreeSet<_> = graph

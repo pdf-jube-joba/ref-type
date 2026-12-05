@@ -319,10 +319,18 @@ impl PackageChecker {
         retain_catalog: bool,
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
+        object_limit: usize,
     ) -> artifact::Result<PackageArtifact> {
         self.complete_prefix()
             .ok_or_else(|| Error("unit contains unchecked declarations".into()))?;
-        self.export_package_state(validity, owner, retain_catalog, boundary, catalog)
+        self.export_package_state(
+            validity,
+            owner,
+            retain_catalog,
+            boundary,
+            catalog,
+            object_limit,
+        )
     }
 
     pub fn export_verified_scope(
@@ -359,7 +367,7 @@ impl PackageChecker {
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
-        self.export_verified_unit(owner, owner, true, boundary, catalog)
+        self.export_verified_unit(owner, owner, true, boundary, catalog, MAX_PACKAGE_BYTES)
     }
 
     #[cfg(test)]
@@ -372,7 +380,7 @@ impl PackageChecker {
         if !self.pending {
             return Err(Error("resume export requires a pending package".into()));
         }
-        self.export_package_state(owner, owner, true, boundary, catalog)
+        self.export_package_state(owner, owner, true, boundary, catalog, MAX_PACKAGE_BYTES)
     }
 
     fn export_package_state(
@@ -382,6 +390,7 @@ impl PackageChecker {
         retain_catalog: bool,
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
+        object_limit: usize,
     ) -> artifact::Result<PackageArtifact> {
         State {
             resolution: &self.resolution,
@@ -396,48 +405,25 @@ impl PackageChecker {
             retain_catalog,
             boundary,
             catalog,
-            ArtifactForm::Package,
+            ArtifactForm::Package(object_limit),
         )
     }
 
-    /// Validate and publish all three environments together. A failed import
-    /// leaves both the live checker and its ownership catalog unchanged.
     pub fn import_verified_unit(
-        &mut self,
+        self,
         package: &PackageArtifact,
-        catalog: &mut ArtifactCatalog,
+        catalog: ArtifactCatalog,
         retain_catalog: bool,
-        boundary: Option<&mut ArtifactBoundary>,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
         modules: impl Fn(&[String]) -> Option<(Module, Arc<syntax::opening::Opening>)>,
-    ) -> artifact::Result<()> {
-        let staged =
-            if self.resolution.order().is_empty() && self.resolution.project().modules.is_empty() {
-                Self::default()
-            } else {
-                Self::restore(&self.checkpoint().map_err(error)?, &sources)
-                    .ok_or_else(|| Error("cannot stage verified unit".into()))?
-            };
-        let origin = boundary.as_ref().map(|_| staged.artifact_boundary());
-        let (mut staged, updated) = staged.import_package_state_owned(
-            package,
-            catalog.clone(),
-            sources,
-            false,
-            retain_catalog,
-        )?;
-        staged
+    ) -> artifact::Result<(Self, ArtifactCatalog)> {
+        let (mut checker, catalog) =
+            self.import_package_state_owned(package, catalog, sources, false, retain_catalog)?;
+        checker
             .resolution
             .attach_deferred(modules)
             .ok_or_else(|| Error("missing deferred source".into()))?;
-        if let Some((boundary, origin)) = boundary.zip(origin) {
-            *boundary = origin;
-        }
-        *self = staged;
-        if retain_catalog {
-            *catalog = updated;
-        }
-        Ok(())
+        Ok((checker, catalog))
     }
 
     pub fn join_verified_unit(
@@ -726,7 +712,7 @@ pub(super) struct State<'a> {
 }
 
 enum ArtifactForm<'a> {
-    Package,
+    Package(usize),
     SourceScope(Option<&'a PackageArtifact>),
 }
 
@@ -738,7 +724,14 @@ impl State<'_> {
         boundary: &ArtifactBoundary,
         catalog: &mut ArtifactCatalog,
     ) -> artifact::Result<PackageArtifact> {
-        self.encode(owner, input, true, boundary, catalog, ArtifactForm::Package)
+        self.encode(
+            owner,
+            input,
+            true,
+            boundary,
+            catalog,
+            ArtifactForm::Package(MAX_PACKAGE_BYTES),
+        )
     }
 
     fn encode(
@@ -878,9 +871,9 @@ impl State<'_> {
         }
         drop(identities);
         let mut next: BTreeMap<String, u64> = BTreeMap::new();
-        let base = match form {
-            ArtifactForm::Package => None,
-            ArtifactForm::SourceScope(base) => base,
+        let (base, object_limit) = match form {
+            ArtifactForm::Package(limit) => (None, limit.min(MAX_PACKAGE_BYTES)),
+            ArtifactForm::SourceScope(base) => (base, MAX_PACKAGE_BYTES),
         };
         let layout = base
             .filter(|a| a.resolver.len() + a.environment.len() >= 16 * 1024)
@@ -959,7 +952,7 @@ impl State<'_> {
         drop(relocation);
         header.sort_by(|(a, _), (b, _)| a.cmp(b));
         let serialization_phase = crate::profiling::Phase::start("artifact.serialize");
-        let environment = artifact::canonical::to_vec_detailed(&workspace, MAX_PACKAGE_BYTES)
+        let environment = artifact::canonical::to_vec_detailed(&workspace, object_limit)
             .map_err(|error| Error(format!("workspace artifact serialization: {error}")))?;
         drop(workspace);
         let resolver_bytes = artifact::canonical::to_vec_detailed(
@@ -984,7 +977,7 @@ impl State<'_> {
                 references: header,
                 resolver,
             },
-            MAX_PACKAGE_BYTES,
+            object_limit,
         )
         .map_err(|error| Error(format!("resolver artifact serialization: {error}")))?;
         drop(serialization_phase);
@@ -1470,7 +1463,14 @@ mod tests {
             .unwrap();
         assert!(
             checker
-                .export_verified_unit([1; 32], [2; 32], true, &boundary, &mut Default::default())
+                .export_verified_unit(
+                    [1; 32],
+                    [2; 32],
+                    true,
+                    &boundary,
+                    &mut Default::default(),
+                    MAX_PACKAGE_BYTES
+                )
                 .is_err()
         );
     }

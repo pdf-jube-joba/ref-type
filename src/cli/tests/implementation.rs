@@ -230,8 +230,9 @@ fn checkpoint_save_failures_are_reported_without_progress_and_can_be_repaired() 
         "blocked artifact directory",
     );
     let (output, report) = fixture.check_with_report(&fixture.0, &["--checkpoint-seconds", "0"]);
-    assert_eq!(output.status.code(), Some(2), "{}", output_details(&output));
-    assert_eq!(report["outcome"], "storage-failure");
+    assert!(output.status.success(), "{}", output_details(&output));
+    assert_eq!(report["outcome"], "accepted");
+    assert_eq!(report["checking"]["package_writes"], 0);
     assert!(report["storage"]["save_failures"].as_u64().unwrap() > 0);
     assert!(
         !report["storage"]["last_save_error"]
@@ -446,7 +447,10 @@ fn cancelling_native_check_reaps_the_worker_and_removes_its_workspace() {
         "src/root.ref",
         &format!("\\module Slow {{\n{declarations}}}\n"),
     );
+    let scratch = fixture.0.join("scratch");
+    fs::create_dir(&scratch).unwrap();
     let mut parent = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .env("TMPDIR", &scratch)
         .arg(&fixture.0)
         .args(["--full-check", "--no-progress"])
         .arg("--report-json")
@@ -490,15 +494,7 @@ fn cancelling_native_check_reaps_the_worker_and_removes_its_workspace() {
         serde_json::from_slice(&fs::read(fixture.0.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["outcome"], "interrupted");
     assert_eq!(report["execution"]["workers"], 1);
-    assert!(
-        fs::read_dir(fixture.0.join("refcache"))
-            .unwrap()
-            .all(|entry| !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".check-"))
-    );
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
 }
 
 #[test]
