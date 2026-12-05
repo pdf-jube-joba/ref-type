@@ -145,11 +145,11 @@ fn standalone_timings_follow_module_completion_order() {
     let fixture = FixtureDirectory::new();
     let root = fixture.write(
         "root.ref",
-        r"\module Consumer {
-            \import \root.Provider[] \as P;
-            \definition id[T: \Prop][t: T]: T := P.id T t;
-        }
-        \module Provider { \definition id[T: \Prop][t: T]: T := t; }",
+        r"\module Provider { \definition id[T: \Prop][t: T]: T := t; }
+        \module Consumer {
+            \import { @Provider[] \as P };
+            \definition id[T: \Prop][t: T]: T := @P.id T t;
+        }",
     );
     let output = run_ref_file_with_args(&fixture.0, &root, &["--no-cache"]).unwrap();
     assert!(output.status.success(), "{}", output_details(&output));
@@ -226,7 +226,7 @@ fn checkpoint_save_failures_are_reported_without_progress_and_can_be_repaired() 
         r"\module Main { \definition P: \Prop := \forall (P: \Prop) -> P -> P; }",
     );
     let blocked = fixture.write(
-        "refcache/typed-units-v2/artifacts",
+        "refcache/typed-units-v3/artifacts",
         "blocked artifact directory",
     );
     let (output, report) = fixture.check_with_report(&fixture.0, &["--checkpoint-seconds", "0"]);
@@ -702,20 +702,20 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     );
     fixture.write(
         "app/src/Right.ref",
-        r"\import base.Core[] \as B; \definition id[x: B.True]: B.True := x;",
+        r"\import { base.Core[] \as B }; \definition id[x: @B.True]: @B.True := x;",
     );
     fixture.write(
         "app/src/User.ref",
-        r"\import \root.Left[] \as L; \definition id[x: L.P]: L.P := x;",
+        r"\import { @Left[] \as L }; \definition id[x: @L.P]: @L.P := x;",
     );
     fixture.write(
         "app/src/Consumer.ref",
-        r"\import \root.User[] \as U; \infer U.id;",
+        r"\import { @User[] \as U }; \infer @U.id;",
     );
     let left = "app/src/Left.ref";
     fixture.write(
         left,
-        r"\import base.Core[] \as B; \definition P: \Prop := B.True;",
+        r"\import { base.Core[] \as B }; \definition P: \Prop := @B.True;",
     );
     let check = |cache: &str| {
         fixture.check_with_report(
@@ -747,7 +747,7 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     assert_eq!(warm["checked_modules"], serde_json::json!([]));
     fixture.write(
         left,
-        r"\import base.Core[] \as B; \definition P: \Prop := \forall (A: \Prop) -> A;",
+        r"\import { base.Core[] \as B }; \definition P: \Prop := \forall (A: \Prop) -> A;",
     );
     let (edited, report) = check("cache");
     assert!(edited.status.success(), "{}", output_details(&edited));
@@ -765,16 +765,16 @@ fn workspace_edit_rechecks_the_importer_and_preserves_its_independent_sibling() 
     assert_eq!(paths(&cold_report["verified_modules"]), verified);
     fixture.write(
         left,
-        r"\import base.Core[] \as B; \definition P: \Prop := B.True;",
+        r"\import { base.Core[] \as B }; \definition P: \Prop := @B.True;",
     );
     fixture.write(
         "app/src/User.ref",
-        r"\import \root.Left[] \as L; \definition id: L.P := \fun (A: \Prop)(a: A) => a;",
+        r"\import { @Left[] \as L }; \definition id: @L.P := \fun (A: \Prop)(a: A) => a;",
     );
     assert!(check("cache").0.status.success());
     fixture.write(
         left,
-        r"\import base.Core[] \as B; \definition P: \Prop := \forall (A: \Prop) -> A;",
+        r"\import { base.Core[] \as B }; \definition P: \Prop := \forall (A: \Prop) -> A;",
     );
     let (warm, report) = check("cache");
     let (empty, clean) = check("empty");
@@ -800,7 +800,7 @@ fn standalone_checked_units_survive_a_new_process_and_keep_partial_scope() {
         "Other.ref",
         r"\definition Truth: \Prop := \forall (P: \Prop) -> P -> P;",
     );
-    let user = r"\import \root.Base[] \as B; \import B.Identity[A := B.Unit] \as I; \infer I.id;";
+    let user = r"\import { @Base[] \as B, @B.Identity[A := @B.Unit] \as I }; \infer @I.id;";
     fixture.write("User.ref", user);
     let check = |cache: &str, selected: bool| {
         let mut args = vec!["--cache-dir", cache, "--diagnostics", "compact"];
@@ -811,7 +811,7 @@ fn standalone_checked_units_survive_a_new_process_and_keep_partial_scope() {
     };
     let (seed, _) = check("cache", false);
     assert!(seed.status.success(), "{}", output_details(&seed));
-    fixture.write("User.ref", &format!("{user} \\infer I.id;"));
+    fixture.write("User.ref", &format!("{user} \\infer @I.id;"));
     let (warm, report) = check("cache", false);
     let (cold, empty) = check("fresh", false);
     assert!(warm.status.success() && cold.status.success());

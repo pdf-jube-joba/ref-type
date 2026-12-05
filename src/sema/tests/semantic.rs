@@ -17,7 +17,7 @@ fn project() -> SourceSnapshot {
     );
     snapshot.insert(
         "/virtual/Left.ref",
-        "\\import \\root.Base[] \\as B;\n\\definition p: \\Prop := B.P;\n",
+        "\\import { @Base[] \\as B };\n\\definition p: \\Prop := @B.P;\n",
     );
     snapshot.insert(
         "/virtual/Right.ref",
@@ -27,7 +27,7 @@ fn project() -> SourceSnapshot {
 }
 
 fn cache_objects(directory: &std::path::Path, kind: Option<u8>) -> Vec<PathBuf> {
-    let mut pending = vec![directory.join("typed-units-v2/objects")];
+    let mut pending = vec![directory.join("typed-units-v3/objects")];
     let mut objects = Vec::new();
     while let Some(path) = pending.pop() {
         for entry in fs::read_dir(path).unwrap() {
@@ -112,10 +112,10 @@ fn unsaved_changes_reuse_unaffected_modules_and_leave_old_snapshots_intact() {
 }
 
 #[test]
-fn temporary_module_dependencies_invalidate_cached_users() {
+fn selected_module_dependencies_invalidate_cached_users() {
     let original = project().with_file(
         "/virtual/Left.ref",
-        r"\definition p: \Prop := \root.Base[].P;",
+        r"\import { @Base[] \as selected }; \definition p: \Prop := @selected.P;",
     );
     let mut database = Database::new();
     let initial = database.check(&original);
@@ -130,22 +130,21 @@ fn temporary_module_dependencies_invalidate_cached_users() {
 }
 
 #[test]
-fn cached_temporary_modules_preserve_local_contexts() {
+fn cached_imports_preserve_term_and_program_contexts() {
     let mut snapshot = SourceSnapshot::new("/virtual/root.ref");
     snapshot.insert("/virtual/root.ref", r"\module Library; \module Use;");
     snapshot.insert(
         "/virtual/Library.ref",
         r"
-        \module Family(A: \Set) { \structure Box: \Set := { value: A, }; }
-        \definition get[A: \Set][x: Family[A := A].Box]: A := x.value;
+        \structure Box[A: \Set]: \Set := { value: A, };
+        \definition get[A: \Set][x: Box[A]]: A := x.value;
         \inductive Unit: \VType := | unit: Unit;
-        \module Value(x: Unit) { \definition value: Unit := x; }
-        \definition identity[x: Unit]: \F(Unit) := \return Value[x := x].value;
+        \definition identity[x: Unit]: \F(Unit) := \return x;
     ",
     );
-    let user = r"\import \root.Library[] \as L;
-        \definition beta[x: L.Unit^]: L.identity^ x = x := \refl(x);
-        \definition get[A: \Set][x: L.Family[A := A].Box]: A := L.get A x;
+    let user = r"\import { @Library[] \as L };
+        \definition beta[x: @L.Unit^]: @L.identity^ x = x := \refl(x);
+        \definition get[A: \Set][x: @L.Box[A]]: A := @L.get A x;
     ";
     snapshot.insert("/virtual/Use.ref", user);
     let cache = Cache::new();
@@ -229,14 +228,14 @@ fn inherited_import_and_macro_scope_changes_invalidate_children() {
     snapshot.insert(
         "/virtual/root.ref",
         r"\module A { \definition P: \Prop := \forall (P: \Prop) -> P -> P; }
-        \module B { \import \root.A[] \as A0; \module Child { \definition p: \Prop := A0.P; } }",
+        \module B { \import { @A[] \as A0 }; \module Child { \definition p: \Prop := @A0.P; } }",
     );
     let mut database = Database::new();
     assert!(database.check(&snapshot).is_success());
     let edited = snapshot.with_file(
         "/virtual/root.ref",
         r"\module A { \definition Q: \Prop := \forall (P: \Prop) -> P -> P; }
-        \module B { \import \root.A[] \as A0; \module Child { \definition p: \Prop := A0.P; } }",
+        \module B { \import { @A[] \as A0 }; \module Child { \definition p: \Prop := @A0.P; } }",
     );
     let changed = database.check(&edited);
     assert!(!changed.is_success());
@@ -295,8 +294,8 @@ fn types_and_outputs_are_independent_of_other_modules_in_the_checking_batch() {
 fn imported_macro_changes_invalidate_expansions_and_references() {
     let mut snapshot = project();
     snapshot.insert("/virtual/Base.ref", r"\macro identity($P):= $P;");
-    snapshot.insert("/virtual/Left.ref", r"\import \root.Base[] \as B;
-        \use B.identity;
+    snapshot.insert("/virtual/Left.ref", r"\import { @Base[] \as B };
+        \use { @B.identity };
         \definition identityProof: \forall (P: \Prop) -> P -> P := identity!{\fun (P: \Prop) => \fun (p: P) => p};");
     let mut database = Database::new();
     let original = database.check(&snapshot);
@@ -316,7 +315,7 @@ fn changing_a_manifest_dependency_rechecks_the_imported_package() {
     );
     snapshot.insert(
         "/virtual/app/src/root.ref",
-        r"\module Main { \import base.A[] \as A; \definition P: \Prop := A.P; }",
+        r"\module Main { \import { base.A[] \as A }; \definition P: \Prop := @A.P; }",
     );
     snapshot.insert("/virtual/base/ref.toml", "[package]\nname = 'base'\n");
     snapshot.insert(
@@ -375,7 +374,7 @@ fn macro_template_references_keep_the_definition_file() {
     );
     snapshot.insert(
         "/virtual/Left.ref",
-        r"\import \root.Base[] \as B; \use B.proposition;
+        r"\import { @Base[] \as B }; \use { @B.proposition };
         \definition result: \Prop := proposition!{};",
     );
     let result = Database::new().check(&snapshot);
@@ -443,7 +442,7 @@ fn package_self_imports_use_the_same_scope_in_full_and_partial_checks() {
     );
     snapshot.insert(
         "/virtual/pkg/src/User.ref",
-        r"\import \root.Base[] \as B; \definition x: \Prop := B.P;",
+        r"\import { @Base[] \as B }; \definition x: \Prop := @B.P;",
     );
     snapshot.insert(
         "/virtual/pkg/src/Other.ref",
@@ -454,7 +453,7 @@ fn package_self_imports_use_the_same_scope_in_full_and_partial_checks() {
     assert!(first.is_success(), "{first:?}");
     let edited = snapshot.with_file(
         "/virtual/pkg/src/User.ref",
-        r"\import \root.Base[] \as B; \definition y: \Prop := B.P;",
+        r"\import { @Base[] \as B }; \definition y: \Prop := @B.P;",
     );
     let changed = database.check(&edited);
     assert!(changed.is_success(), "{changed:?}");
@@ -557,7 +556,7 @@ fn inspection_and_named_inference_diagnostics_reach_editor_queries() {
 }
 
 #[test]
-fn nested_child_edits_invalidate_parent_users_and_match_clean_checks() {
+fn nested_child_edits_change_importer_output_in_warm_and_clean_checks() {
     let mut snapshot = SourceSnapshot::new("/virtual/root.ref");
     snapshot.insert("/virtual/root.ref", r"\module Parent; \module Consumer;");
     snapshot.insert(
@@ -566,8 +565,6 @@ fn nested_child_edits_invalidate_parent_users_and_match_clean_checks() {
         \inductive Unit: \Set := | first: Unit | second: Unit;
         \definition Carrier: \Set := Unit;
         \module Math;
-        \import \root.Parent[].Math[].Specification[].Def[] \as D;
-        \definition result: Carrier := D.result;
     ",
     );
     snapshot.insert("/virtual/Parent/Math.ref", r"\module Specification;");
@@ -577,8 +574,9 @@ fn nested_child_edits_invalidate_parent_users_and_match_clean_checks() {
     snapshot.insert(
         "/virtual/Consumer.ref",
         r"
-        \import \root.Parent[] \as P;
-        \definition result: P.Carrier := P.result;
+        \import { @Parent[] \as P, @P.Math[].Specification[].Def[] \as D };
+        \definition result: @P.Carrier := @D.result;
+        \normalize result;
     ",
     );
     let cache = Cache::new();
@@ -589,7 +587,17 @@ fn nested_child_edits_invalidate_parent_users_and_match_clean_checks() {
     let edited = snapshot.with_file(file, r"\definition result: Carrier := Unit::second;");
     let changed = database.check(&edited);
     assert!(changed.is_success(), "{changed:?}");
-    assert_ne!(first, changed);
+    let output = |result: &sema::SemanticResult| {
+        result
+            .modules
+            .iter()
+            .find(|m| m.path == ["Consumer"])
+            .unwrap()
+            .outputs
+            .clone()
+    };
+    assert!(!output(&first).is_empty());
+    assert_ne!(output(&first), output(&changed));
     assert_eq!(changed, Database::new().check(&edited));
     assert_eq!(changed, Database::with_cache(&cache.0).check(&edited));
 }
@@ -610,8 +618,8 @@ fn structure_members_preserve_source_identity_and_invalidate_users() {
     );
     snapshot.insert(
         "/virtual/Use.ref",
-        r"\import \root.Shapes[] \as S;
-\definition same: (S.Equality S.Unit).R S.Unit::unit S.Unit::unit := \refl(S.Unit::unit);",
+        r"\import { @Shapes[] \as S };
+\definition same: (@S.Equality @S.Unit).R @S.Unit::unit @S.Unit::unit := \refl(@S.Unit::unit);",
     );
     snapshot.insert(
         "/virtual/Other.ref",
@@ -671,7 +679,7 @@ fn edited_user_restores_dependency_environment_in_memory_and_from_disk() {
         let edited = snapshot.with_file(
             "/virtual/Left.ref",
             format!(
-                "\\import \\root.Base[] \\as B;\n\\definition changed{index}: \\Prop := B.P;\n"
+                "\\import {{ @Base[] \\as B }};\n\\definition changed{index}: \\Prop := @B.P;\n"
             ),
         );
         let clean = Database::new().check(&edited);
@@ -698,6 +706,7 @@ fn restored_environment_preserves_instantiations_program_reflection_and_outputs(
     snapshot.insert(
         "/virtual/Source.ref",
         r"
+\inductive Unit: \VType := | unit: Unit;
 \inductive Box[X: \VType]: \VType := | box: X -> Box;
 \module Record(A: \Set, a: A) {
   \structure Box: \Set := { value: A, };
@@ -707,23 +716,21 @@ fn restored_environment_preserves_instantiations_program_reflection_and_outputs(
     snapshot.insert(
         "/virtual/Library.ref",
         r"
-\import \root.Source[] \as S;
-\inductive Unit: \VType := | unit: Unit;
-\definition boxed: S.Box[Unit] := S.Box[Unit]::box Unit::unit;
-\definition package: \Box[\F(S.Box[Unit])] := \box[_](\return(boxed));
-\import \root.Source[].Record[A := Unit^, a := Unit^::unit] \as R;
-\check R.Box::value R.boxed: Unit^;
+\import { @Source[] \as S, @S.Record[A := @S.Unit^, a := @S.Unit^::unit] \as R };
+\definition boxed: @S.Box[@S.Unit] := @S.Box[@S.Unit]::box @S.Unit::unit;
+\definition package: \Box[\F(@S.Box[@S.Unit])] := \box[_](\return(boxed));
+\check @R.Box::value @R.boxed: @S.Unit^;
 \normalize \squash[_](package);
 ",
     );
-    let user = r"\import \root.Library[] \as L; \infer L.boxed^;";
+    let user = r"\import { @Library[] \as L }; \infer @L.boxed^;";
     snapshot.insert("/virtual/Use.ref", user);
     let cache = Cache::new();
     let first = Database::with_cache(&cache.0).check(&snapshot);
     assert!(first.is_success(), "{first:?}");
     let edited = snapshot.with_file(
         "/virtual/Use.ref",
-        format!("{user}\n\\normalize \\squash[_](L.package);"),
+        format!("{user}\n\\normalize \\squash[_](@L.package);"),
     );
     let mut database = Database::with_cache(&cache.0);
     let result = database.check(&edited);
@@ -745,7 +752,7 @@ fn damaged_environment_falls_back_and_restored_errors_match_full_checks() {
     assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
     let edited = snapshot.with_file(
         "/virtual/Left.ref",
-        r"\import \root.Base[] \as B; \definition wrong: B.P := ?;",
+        r"\import { @Base[] \as B }; \definition wrong: @B.P := ?;",
     );
     let mut database = Database::with_cache(&cache.0);
     let failed = database.check(&edited);
@@ -776,7 +783,7 @@ fn damaged_disjoint_closures_rebuild_and_repair_independent_units() {
     );
     snapshot.insert(
         "/virtual/Right.ref",
-        r"\import \root.Extra[] \as E; \definition x: E.Unit := E.Unit::unit;",
+        r"\import { @Extra[] \as E }; \definition x: @E.Unit := @E.Unit::unit;",
     );
     let cache = Cache::new();
     assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
@@ -788,7 +795,7 @@ fn damaged_disjoint_closures_rebuild_and_repair_independent_units() {
     }
     let edited = snapshot.with_file(
         "/virtual/Left.ref",
-        r"\import \root.Base[] \as B; \definition q: \Prop := B.P;",
+        r"\import { @Base[] \as B }; \definition q: \Prop := @B.P;",
     );
     let mut database = Database::with_cache(&cache.0);
     assert_eq!(database.check(&edited), Database::new().check(&edited));
@@ -797,7 +804,7 @@ fn damaged_disjoint_closures_rebuild_and_repair_independent_units() {
     assert!(database.stats().environment_writes > 0);
     let edited = edited.with_file(
         "/virtual/Right.ref",
-        r"\import \root.Extra[] \as E; \definition y: E.Unit := E.Unit::unit;",
+        r"\import { @Extra[] \as E }; \definition y: @E.Unit := @E.Unit::unit;",
     );
     let mut repaired = Database::with_cache(&cache.0);
     let result = repaired.check(&edited);
@@ -808,23 +815,23 @@ fn damaged_disjoint_closures_rebuild_and_repair_independent_units() {
 }
 
 #[test]
-fn user_body_edits_reuse_imports_scheduled_after_its_parameters() {
-    let mut snapshot = project();
-    snapshot.insert(
+fn moving_an_imported_sibling_past_the_user_invalidates_warm_and_focused_checks() {
+    let initial = project();
+    let cache = Cache::new();
+    assert!(Database::with_cache(&cache.0).check(&initial).is_success());
+    let edited = initial.with_file(
         "/virtual/root.ref",
         r"\module Left; \module Base; \module Right;",
     );
-    let cache = Cache::new();
-    assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
-    let edited = snapshot.with_file(
-        "/virtual/Left.ref",
-        r"\import \root.Base[] \as B; \definition renamed: \Prop := B.P;",
+    let mut warm = Database::with_cache(&cache.0);
+    let rejected = warm.check(&edited);
+    assert!(!rejected.is_success());
+    assert_eq!(
+        rejected.diagnostics,
+        Database::new().check(&edited).diagnostics
     );
-    let mut database = Database::with_cache(&cache.0);
-    assert_eq!(database.check(&edited), Database::new().check(&edited));
-    assert!(database.stats().environment_hits > 0);
-    assert_eq!(database.stats().checked_modules, 1);
-    assert_eq!(database.stats().restored_modules, 2);
+    let alone = Database::with_cache(&cache.0).module(&edited, &["Left".into()]);
+    assert_eq!(rejected.diagnostics, alone.diagnostics);
 }
 
 #[test]
@@ -881,7 +888,7 @@ fn recovery_reuses_verified_dependencies_without_retrying_failed_modules() {
     for name in ["First", "Second"] {
         snapshot.insert(
             format!("/virtual/{name}.ref"),
-            r"\import \root.Base[] \as B; \definition bad: B.P := \Set;",
+            r"\import { @Base[] \as B }; \definition bad: @B.P := \Set;",
         );
     }
     let mut database = Database::new();
@@ -1047,7 +1054,7 @@ fn live_progress_includes_package_roots_without_changing_module_timings() {
     );
     snapshot.insert(
         "/virtual/app/src/root.ref",
-        r"\module Main { \import base.A[] \as A; \definition P: \Prop := A.P; }",
+        r"\module Main { \import { base.A[] \as A }; \definition P: \Prop := @A.P; }",
     );
     snapshot.insert("/virtual/base/ref.toml", "[package]\nname = 'base'\n");
     snapshot.insert(
@@ -1144,9 +1151,8 @@ fn namespace_imports_select_used_descendants_and_preserve_cache_dependencies() {
     assert!(!left.modules.iter().any(|m| m.path == ["Base", "Unused"]));
     let uses_child = snapshot.with_file(
         "/virtual/Left.ref",
-        r"\import \root.Base[] \as B;
-\import B.Used[] \as Child;
-\definition p: \Prop := Child.Q;",
+        r"\import { @Base[] \as B, @B.Used[] \as Child };
+\definition p: \Prop := @Child.Q;",
     );
     let left = database.module(&uses_child, &["Left".into()]);
     assert!(left.is_success(), "{left:?}");
@@ -1227,9 +1233,10 @@ fn aliased_macro_calls_navigate_to_the_original_definition_and_invalidate() {
         r"\module Values(A: \Set, a, b: A) { \macro macro() := inner!{}; \macro inner() := a; }",
     );
     let consumer = r"\module Consumer(A: \Set, a, b: A) {
+      \import { @T[].Values[A := A, a := a, b := b] \as macros };
+      \use { @macros.macro \as chosen };
       \definition law: a = a := \refl(chosen!{});
       \definition two: a = a := (\fun (value: A) => \refl(chosen!{})) chosen!{};
-      \use \root.T[].Values[A := A, a := a, b := b].macro \as chosen;
     }";
     snapshot.insert("/virtual/M.ref", consumer);
     let mut database = Database::new();

@@ -17,7 +17,7 @@ The following symbols are syntax tokens.
 
 ```text
 ( ) \( \) { } [ ]
-^ | : ; . , = ! :: ::#
+@ ^ | : ; . , = ! :: ::#
 -> ~> <- => :=
 ```
 
@@ -31,17 +31,16 @@ Use square brackets for arguments to types, definitions, constructors, type-asso
 ```text
 Type[A, B]
 Type[A, B]::item argument
-\import my_package.M[A := T, x := value] \as Alias;
-\import my_package.M[] \as Alias;
+\import { my_package.M[A := T, x := value] \as Alias };
 ```
 
-Use `.` and `::` to access names.
+Use `@Alias.name` for an exported item, `value.field` for a record projection and `Type::item` for an associated member.
 
 ```text
 name
-Import.name
+@Import.name
 Type[A]::item
-Import.Type[A]::item
+@Import.Type[A]::item
 ```
 
 Appending `^` to a Program name refers to its reflection into Set.
@@ -52,8 +51,8 @@ Bool^::true
 Wrap^[Bool^]
 value^
 identity^
-Import.Bool^
-Import.value^
+@Import.Bool^
+@Import.value^
 Pair[Bool]::first^
 Pair[Bool]::#^
 ```
@@ -99,52 +98,61 @@ Constraints display source metavariable numbers, origin locations, and expressio
 
 ## 2. Modules
 
-A root file contains module declarations and may be empty. Modules may be nested.
-Ordinary term names resolve in the context at their declaration, while macro definitions and use declarations apply throughout the body and child modules.
+A standalone file contains module declarations. A package root and an external module file contain module items. Each module begins with an optional import block and an optional macro use block, in that order. The first body item ends the opening. Each child has its own opening.
 
 ```text
 \module Name(parameters) {
-  <module-item>*
+  \import { <imports> };
+  \use { <macro selections> };
+  <body items>
 }
 
 \module Name(parameters);
 ```
 
-A declaration ending in `;` is an external module whose items reside in the corresponding `Name.ref` file.
-Child module file paths follow the module nesting.
+Parameter types can use earlier parameters and enclosing names visible at the declaration. A child inherits earlier siblings, term declarations, import aliases and visible macros at that position. An external declaration captures the same scope as an inline declaration, including when checking the child on its own. Its body resides in the corresponding `Name.ref` file beneath the parent's source directory.
 
 ### Imports
 
-```text
-\import .Child[A := T] \as C;
-\import \root.Top[A := T] \as RootTop;
-\import \parent.Sibling[] \as S;
-\import \parent.\parent.Outer[] \as O;
-\import my_package.Top[A := T] \as T;
-\import my_package.Top[A := T].Nested[] \as N;
-\import ExistingAlias.Child[x := value] \as Child;
-```
-
-Argument counts, names, and order must match the parameter declaration.
-A leading `.` starts lookup in the current module; `\parent.` starts one module above it.
-`\root.` starts at the current package root; a package name starts at that package's root.
-Metavariable inference is not performed in module arguments.
-
-### Instantiation in expressions
+A manifest dependency name starts a package path. Use `@Name[...]` to select a visible module declaration and `@alias.Child[...]` to select a child of a bound instance. Supply every parameter by name in declaration order at the segment that declares it. Write `[]` for a module with no parameters. Entries bind aliases from left to right, including within groups. Argument expressions may use module parameters and members of inherited or earlier imported instances. Unqualified parent body definitions, later aliases and names introduced by a definition, proof or record declaration are outside the import argument scope. A field of a module parameter can be selected in the usual way.
 
 ```text
-\definition carrier[A: \Set]: \Set := Family[A := A].Carrier;
-\definition rootCarrier[A: \Set]: \Set := \root.Family[A := A].Carrier;
-\definition disk[n: Nat^]: \Set := Euclidean.Dimension[n := n].Disk;
-\structure Cell: \Set := {
-  dimension: Nat^,
-  point: Euclidean.Dimension[n := dimension].Disk,
-};
+\module Checkout {
+  \import {
+    accounts.{
+      Currency[] \as money,
+      Ledger[Amount := @money.Coin] \as book,
+      Proofs[] \as proofs,
+    },
+    @book.Entry[] \as entry,
+  };
+  \use { @proofs.reflexive };
+  \definition paid[entry: @entry.Receipt]: @money.Coin := entry.paid;
+  \module Audit(r: @entry.Receipt) {
+    \definition unchanged: r.paid = r.paid := reflexive!{r.paid};
+  }
+}
 ```
 
-Module arguments are checked at the reference site, which selects an item from the instantiated module.
-Arguments may refer to function arguments or preceding record fields.
-See the [module specialization tests](../../tests/packages/specialization.md) for inductive instantiation and Program local arguments.
+A path binds its final selection under the module name or the name given by `\as`. For example, `accounts.Ledger[Amount := Amount].Entry[]` binds only `@Entry`. To bind both parent and child, use `accounts.{Ledger[Amount := Amount] \as book}.{Entry[] \as entry}`. A group followed by a continuation must select exactly one parent. Aliases in one block must be distinct. Two aliases for the same module applied to the same arguments share the types declared by that instance.
+
+### Choosing arguments per call
+
+In a type, term, proof, Program expression or macro template, `@alias.item` selects an export of the instance fixed by an opening import. A later dot projects a field of the resulting term. Select child modules in the opening block before using their exports. Module instantiation is unavailable in expressions, even with closed arguments.
+
+If the caller chooses a value for each call, give the exported definition a term parameter. Here the import fixes the type `A`, and each call of `id` supplies its own `x`.
+
+```text
+\module Functions(A: \Set) {
+  \definition id[x: A]: A := x;
+}
+\module Client(A: \Set) {
+  \import { @Functions[A := A] \as f };
+  \definition copy[x: A]: A := @f.id x;
+}
+```
+
+When the result contains a type and an operation or law about that type, return a declaration bundle from the function. For example, the two projections `(at n).Carrier` and `(at n).point` select fields of the same result, preserving their dependency on `n`. See [declaration bundles](structure.md#declaration-bundles).
 
 ## 3. Declarations
 
@@ -234,8 +242,8 @@ The following example assumes a `std` dependency configured as described in [CLI
 The [machine tests](../../tests/language/declarations/machines.md) contain self-contained definitions and executable examples of these bundles.
 
 ```text
-\import std.Program[] \as P;
-\definition identity: P.Correspondence := P.Correspondence {
+\import { std.Program[] \as P };
+\definition identity: @P.Correspondence := @P.Correspondence {
   T := \U(A ~> \F(A)),
   program := \thunk(\cfun(x: A) => \return x),
   specification := \fun(x: A^) => x,
@@ -247,7 +255,7 @@ After supplying a `Machine`'s `State`, `Output`, `step`, and `terminates` fields
 The `runBox` definition boxes the machine's execution.
 
 ```text
-P.runBox machine
+@P.runBox machine
 ```
 
 Boxes retain type and value parameters.
@@ -579,21 +587,21 @@ For Set types `State` and `Output` and a step function `step: State -> \RunStep[
 The following `T` names refer to the `std` library, not built-in syntax; the [termination tests](../../tests/language/general-recursion/termination.md) also express the required proposition directly.
 
 ```ref
-\import std.Logic[].Termination[
+\import { std.Logic[].Termination[
   State := State, Output := Output, step := step
-] \as T;
+] \as T };
 ```
 
-`T.Holds initial` unfolds to the following type.
+`@T.Holds initial` unfolds to the following type.
 
 ```ref
 \forall (P: State -> \Prop) ->
-  (\forall (x: State) -> T.ready P (step x) -> P x) -> P initial
+  (\forall (x: State) -> @T.ready P (step x) -> P x) -> P initial
 ```
 
-`T.ready P` returns `P next` for `continue next` and `\forall (Q: \Prop) -> Q -> Q` for `finish output`.
-`T.intro state certificate` proves `T.Holds state` from `certificate: T.ready T.Holds (step state)`.
-`T.descent from to termination edge` proves `T.Holds to` from `termination: T.Holds from` and `edge: step from = \continue[State, Output](to)`.
+`@T.ready P` returns `P next` for `continue next` and `\forall (Q: \Prop) -> Q -> Q` for `finish output`.
+`@T.intro state certificate` proves `@T.Holds state` from `certificate: @T.ready @T.Holds (step state)`.
+`@T.descent from to termination edge` proves `@T.Holds to` from `termination: @T.Holds from` and `edge: step from = \continue[State, Output](to)`.
 
 ### Run
 

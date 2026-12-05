@@ -69,7 +69,7 @@ Selecting a package root with `--module example` also builds that complete packa
 
 Passing `--module example.Main` selects an editing request for that module, its children and their dependencies. Add `--module-only` to exclude unrelated children. The checker can import complete external packages and restore verified dependencies from an editing cache. It checks the requested leaf in that environment. A successful editing request certifies only the covered modules. Use qualified paths such as `Name#2` from `--list-modules` for duplicate names.
 
-The first check with independent dependency scopes builds the necessary typed state in `typed-units-v2/` under the chosen cache directory. Earlier caches, including v0.1.4’s `typed-units-v1/`, remain on disk. Later checks validate the checker, settings, manifests, scope, source and dependency identities before reusing stored types. Changes to visible headers or source locations can cause conservative misses.
+The first check with ordered module imports rebuilds the necessary typed state in `typed-units-v3/` under the chosen cache directory. Earlier cache directories remain on disk. The new artifacts record the visibility of names at each child declaration. Later checks validate the checker, settings, manifests, scope, source and dependency identities before reusing stored types. Changes to visible headers or source locations can cause conservative misses.
 
 On Linux a supervisor monitors package workers. Ordinary builds retain completed scope artifacts. For an interruptible long build, pass `--checkpoint-seconds N` to save a verified package prefix at module boundaries. A later matching build can import that prefix. Pending worker state from earlier cache formats is rebuilt.
 

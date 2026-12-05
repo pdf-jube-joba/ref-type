@@ -2,7 +2,7 @@
 
 ## Function extensionality over specialized refinements
 
-For functions whose argument types are point-specialized quotients, the same extensionality proof works with an explicit type, a function-type alias, or a local module.
+For functions whose argument types are point-specialized quotients, the same extensionality proof works with explicit types and equivalent function-type definitions.
 
 ```toml case
 id = "extensionality-over-specialized-refinements"
@@ -11,24 +11,21 @@ expect = "accept"
 ```
 
 ```ref file=src/root.ref
-\module Quotient(A: \Set, Equivalent: A -> A -> \Prop) {
-  \definition ClassOf[x: A]: \Pow A := { y: A \where Equivalent x y };
-  \definition Representative[C: \Pow A]: \Set := \Cast[A] ({ x: A \where C = ClassOf x });
-  \definition IsClass[C: \Pow A]: \Prop := \exists Representative C;
-  \definition Carrier: \Set := \Cast[\Pow A] ({ C: \Pow A \where IsClass C });
+\module Quotient {
+  \definition ClassOf[A: \Set][Equivalent: A -> A -> \Prop][x: A]: \Pow A := { y: A \where Equivalent x y };
+  \definition Representative[A: \Set][Equivalent: A -> A -> \Prop][C: \Pow A]: \Set := \Cast[A] ({ x: A \where C = ClassOf A Equivalent x });
+  \definition IsClass[A: \Set][Equivalent: A -> A -> \Prop][C: \Pow A]: \Prop := \exists (Representative A Equivalent C);
+  \definition Carrier[A: \Set][Equivalent: A -> A -> \Prop]: \Set := \Cast[\Pow A] ({ C: \Pow A \where IsClass A Equivalent C });
 }
 \module IndexedFunctions(I: \Set) {
+  \import { @Quotient[] \as Q };
   \structure Family := { Index: \Set, Value: \Set, };
   \structure Representative[M: Family, x: M.Index]: \Set := {
     index: \Cast[M.Index] ({ y: M.Index \where y = x }),
     value: M.Value,
   };
-  \module AtIndex(M: Family, x: M.Index) {
-    \definition Equivalent[a, b: Representative[M, x]]: \Prop := a.value = b.value;
-    \import \root.Quotient[A := Representative[M, x], Equivalent := Equivalent] \as Q;
-    \definition Carrier: \Set := Q.Carrier;
-  }
-  \definition Selected[M: Family][x: M.Index]: \Set := AtIndex[M := M, x := x].Carrier;
+  \definition Equivalent[M: Family][x: M.Index][a, b: Representative[M, x]]: \Prop := a.value = b.value;
+  \definition Selected[M: Family][x: M.Index]: \Set := @Q.Carrier (Representative[M, x]) (Equivalent M x);
   \definition Functions[M: Family]: \Set := \forall (x: M.Index) -> (I -> Selected M x) -> M.Value;
   \definition Pointwise[M: Family][f, g: Functions M]: \Prop :=
     \forall (x: M.Index)(v: I -> Selected M x) -> f x v = g x v;
@@ -41,27 +38,25 @@ expect = "accept"
     \forall (x: M.Index) -> Function (Function I (Selected M x)) M.Value;
   \definition aliasExt: \forall (M: Family)(f, g: aliased M) -> Pointwise M f g -> f = g := ext;
 
-  \module At(M: Family, x: M.Index) {
-    \definition Arguments: \Set := I -> Selected M x;
-    \definition Function: \Set := Arguments -> M.Value;
-  }
-  \definition scoped[M: Family]: \Set := \forall (x: M.Index) -> At[M := M, x := x].Function;
+  \definition Arguments[M: Family][x: M.Index]: \Set := I -> Selected M x;
+  \definition Codomain[M: Family][x: M.Index]: \Set := Arguments M x -> M.Value;
+  \definition scoped[M: Family]: \Set := \forall (x: M.Index) -> Codomain M x;
   \definition copy[M: Family][f: scoped M]: scoped M :=
     \fun (x: M.Index)(v: _) => f x v;
   \definition copyAt[M: Family][f: scoped M]: scoped M :=
-    \fun (x: M.Index)(v: At[M := M, x := x].Arguments) => f x v;
+    \fun (x: M.Index)(v: Arguments M x) => f x v;
   \definition scopedExt: \forall (M: Family)(f, g: scoped M) -> Pointwise M f g -> f = g := ext;
 }
 ```
 
 ## Field types from direct module instantiation
 
-After specializing inline module arguments, the structure's fields can be used as types.
+A member in a type must come from an opening import.
 
 ```toml case
 id = "direct-instantiation-field-type"
 scope = "package"
-expect = "accept"
+expect = "reject"
 ```
 
 ```ref file=src/root.ref
@@ -69,11 +64,11 @@ expect = "accept"
   \structure Space := { Point: \Set, };
 }
 \module Model(A: \Set) {
-  \import \root.Shapes[] \as Shapes;
-  \definition space: Shapes.Space := Shapes.Space { Point := A };
+  \import { @Shapes[] \as Shapes };
+  \definition space: @Shapes.Space := @Shapes.Space { Point := A };
 }
 \module Client(B: \Set, x: B) {
-  \definition identity: \root.Model[A := B].space.Point := x;
+  \definition identity: @Model[A := B].space.Point := x;
 }
 ```
 
@@ -92,12 +87,12 @@ expect = "accept"
   \structure Space := { Point: \Set, };
 }
 \module Model(A: \Set) {
-  \import \root.Shapes[] \as Shapes;
-  \definition space: Shapes.Space := Shapes.Space { Point := A };
+  \import { @Shapes[] \as Shapes };
+  \definition space: @Shapes.Space := @Shapes.Space { Point := A };
 }
 \module Client(B: \Set, x: B) {
-  \import \root.Model[A := B] \as Chosen;
-  \definition identity: Chosen.space.Point := x;
+  \import { @Model[A := B] \as Chosen };
+  \definition identity: @Chosen.space.Point := x;
 }
 ```
 
@@ -116,22 +111,21 @@ expect = "accept"
   \structure Bundle := { Carrier: \Set };
 }
 \module Family(I: \Set, types: I -> \Set) {
-  \import \root.Shapes[] \as Shapes;
+  \import { @Shapes[] \as Shapes };
   \module At(i: I) {
     \definition Carrier: \Set := types i;
-    \definition bundle: Shapes.Bundle := Shapes.Bundle { Carrier := Carrier };
+    \definition bundle: @Shapes.Bundle := @Shapes.Bundle { Carrier := Carrier };
   }
-  \definition bundle[i: I]: Shapes.Bundle := At[i := i].bundle;
   \module Client(j: I, x: types j) {
-    \import \parent.At[i := j] \as Piece;
-    \definition identity: Piece.bundle.Carrier := x;
+    \import { @At[i := j] \as Piece };
+    \definition identity: @Piece.bundle.Carrier := x;
   }
 }
 ```
 
 ## Parameterized types remain valid in inner module imports
 
-A local import appearing in a parameter type can be referenced with the same arguments from an inner module.
+A child can type its parameter using a parent's ordered import. An inner module selects maps with that same parameter context.
 
 ```toml case
 id = "parameter-types-and-inner-module-imports"
@@ -148,23 +142,29 @@ expect = "accept"
     \definition Map: \Set := \Cast[Data] ({ data: Data \where Laws[data] });
   }
   \module Composable(A, B, C: Carrier) {
-    \import \parent.Map[C := A, D := B] \as Left;
-    \import \parent.Map[C := B, D := C] \as Right;
-    \structure Data: \Set := { left: Left.Map, right: Right.Map };
+    \import {
+      @Map[C := A, D := B] \as Left,
+      @Map[C := B, D := C] \as Right,
+    };
+    \structure Data: \Set := { left: @Left.Map, right: @Right.Map };
     \structure Laws[data: Data]: \Prop := { same: \forall (x: A.Carrier) -> data.left.apply x = data.left.apply x };
     \definition Pair: \Set := \Cast[Data] ({data: Data \where Laws[data]});
   }
 }
 \module IndexedMappings {
-  \import \root.Mappings[] \as Mappings;
-  \module On(Index: \Set, A, B, C: Index -> Mappings.Carrier,
-  sequences: \forall (x: Index) -> Mappings.Composable[A := A x, B := B x, C := C x].Pair) {
-    \definition leftCarrier[x: Index]: \Set := (A x).Carrier;
-    \module At(x, y: Index) {
-      \import Mappings.Map[C := A x, D := A y] \as Left;
-      \import Mappings.Map[C := B x, D := B y] \as Middle;
-      \import Mappings.Map[C := C x, D := C y] \as Right;
-      \structure Data: \Set := { left: Left.Map, middle: Middle.Map, right: Right.Map };
+  \import { @Mappings[] \as Mappings };
+  \module On(Index: \Set, A, B, C: Index -> @Mappings.Carrier, index: Index) {
+    \import { @Mappings.Composable[A := A index, B := B index, C := C index] \as Selected };
+    \module WithSequence(sequence: @Selected.Pair) {
+      \definition leftCarrier[x: Index]: \Set := (A x).Carrier;
+      \module At(x, y: Index) {
+        \import {
+          @Mappings.Map[C := A x, D := A y] \as Left,
+          @Mappings.Map[C := B x, D := B y] \as Middle,
+          @Mappings.Map[C := C x, D := C y] \as Right,
+        };
+        \structure Data: \Set := { left: @Left.Map, middle: @Middle.Map, right: @Right.Map };
+      }
     }
   }
 }
@@ -187,21 +187,32 @@ expect = "accept"
   \module Constant(family: Family) {
     \definition package: Package := Package { family := family, value := family.seed };
   }
-  \module Seed {
+  \module SeedValue {
     \definition family: Family := Family { Carrier := A, seed := a };
-    \import \parent.Constant[family := family] \as Constant;
-    \definition package: Package := Constant.package;
+  }
+  \module Seed {
+    \import {
+      @SeedValue[] \as Value,
+      @Constant[family := @Value.family] \as Constant,
+    };
+    \definition package: Package := @Constant.package;
   }
   \module At(C: Package) {
     \definition value: C.family.Carrier := C.family.seed;
   }
 }
-\module Test {
+\module TestTypes {
   \inductive Unit: \Set := | unit: Unit;
-  \import \root.NestedStructures[A := Unit, a := Unit::unit] \as T;
-  \import T.Seed[] \as Seed;
-  \import T.At[C := Seed.package] \as At;
-  \definition result: Unit := At.value;
+}
+\module Test {
+  \import {
+    @TestTypes[] \as Inputs,
+    @NestedStructures[A := @Inputs.Unit, a := @Inputs.Unit::unit] \as T,
+    @T.Seed[] \as Seed,
+    @T.At[C := @Seed.package] \as At,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition result: Unit := @At.value;
 }
 ```
 
@@ -219,24 +230,19 @@ expect = "accept"
 \module Structures {
   \structure Selection[Carrier: \Set]: \Set := { members: \Pow Carrier, };
 }
-\module Selection(Carrier: \Set) {
-  \definition Selection: \Set := \root.Structures[].Selection[Carrier];
-  \definition Good[selection: Selection]: \Prop := selection = selection;
-}
-\module View(M: \Set, selection: \root.Selection[Carrier := M].Selection) {
-  \definition View: \Set := M;
-}
 \module Example {
-  \definition ViewedType[M: \Set][selection: \root.Structures[].Selection[M]]: \Set :=
-    \root.View[M := M, selection := selection].View;
+  \import { @Structures[] \as S };
+  \definition Good[M: \Set][s: @S.Selection[M]]: \Prop := s = s;
+  \definition ViewedType[M: \Set][selection: @S.Selection[M]]: \Set :=
+    M;
   \structure Bundle := {
     Carrier: \Set,
-    selection: \root.Selection[Carrier := Carrier].Selection,
-    good: \root.Selection[Carrier := Carrier].Good selection,
+    selection: @S.Selection[Carrier],
+    good: Good Carrier selection,
   };
-  \definition bundle[A: \Set][s: \root.Structures[].Selection[A]]: Bundle :=
+  \definition bundle[A: \Set][s: @S.Selection[A]]: Bundle :=
     Bundle { Carrier := A, selection := s, good := \refl(s) };
-  \definition identity[A: \Set][s: \root.Structures[].Selection[A]][x: A]:
+  \definition identity[A: \Set][s: @S.Selection[A]][x: A]:
     (bundle A s).Carrier := x;
 }
 ```
@@ -254,14 +260,12 @@ expect = "accept"
 ```ref file=src/root.ref
 \module LocalIndicesInSpecializedFunctions {
   \inductive Nat: \Set := | zero: Nat | succ: Nat -> Nat;
-  \module At(n: Nat) {
-    \definition Carrier: \Set := \Cast[Nat] ({ k: Nat \where k = n });
-    \definition identity[x: Carrier]: Carrier := x;
-  }
-  \definition apply[n: Nat][x: At[n := n].Carrier]: At[n := n].Carrier :=
-    At[n := n].identity x;
-  \definition underLambda: \forall (n: Nat) -> At[n := n].Carrier -> At[n := n].Carrier :=
-    \fun (n: Nat) (x: At[n := n].Carrier) => At[n := n].identity x;
+  \definition Carrier[n: Nat]: \Set := \Cast[Nat] ({ k: Nat \where k = n });
+  \definition identity[n: Nat][x: Carrier n]: Carrier n := x;
+  \definition apply[n: Nat][x: (Carrier n)]: (Carrier n) :=
+    identity n x;
+  \definition underLambda: \forall (n: Nat) -> (Carrier n) -> (Carrier n) :=
+    \fun (n: Nat) (x: (Carrier n)) => identity n x;
 }
 ```
 
@@ -280,20 +284,22 @@ expect = "accept"
   \structure Bundle := { Carrier: \Set, };
 }
 \module Family(I: \Set, types: I -> \Set) {
-  \import \root.Shapes[] \as Shapes;
+  \import { @Shapes[] \as Shapes };
   \module At(i: I) {
     \definition Carrier: \Set := types i;
-    \definition bundle: Shapes.Bundle := Shapes.Bundle { Carrier := Carrier };
+    \definition bundle: @Shapes.Bundle := @Shapes.Bundle { Carrier := Carrier };
   }
   \module From(i: I) {
-    \import \parent.At[i := i] \as Chosen;
-    \definition bundle: Shapes.Bundle := Chosen.bundle;
+    \import { @At[i := i] \as Chosen };
+    \definition bundle: @Shapes.Bundle := @Chosen.bundle;
   }
-  \definition bundle[i: I]: Shapes.Bundle := From[i := i].bundle;
 }
 \module Consumer(J: \Set, family: J -> \Set) {
-  \import \root.Family[I := J, types := family] \as F;
-  \definition identity[j: J][x: family j]: (F.bundle j).Carrier := x;
+  \import { @Family[I := J, types := family] \as F };
+  \module At(j: J) {
+    \import { @F.From[i := j] \as Selected };
+    \definition identity[x: family j]: @Selected.bundle.Carrier := x;
+  }
 }
 ```
 
@@ -311,12 +317,8 @@ expect = "accept"
 \module IndexedStructureResultsPreserveArguments(A: \Set) {
   \inductive Nat: \Set := | zero: Nat | succ: Nat -> Nat;
   \structure Operator[k: Nat] := { apply: A -> A, };
-  \module At(k: Nat) {
-    \definition step[previous: Operator[k]]: Operator[Nat::succ k] :=
-      Operator[Nat::succ k] { apply := previous.apply };
-  }
   \definition step[k: Nat][previous: Operator[k]]: Operator[Nat::succ k] :=
-    At[k := k].step previous;
+    Operator[Nat::succ k] { apply := previous.apply };
   \definition identity[k: Nat][x: A]: (step k (Operator[k] {
     apply := \fun (y: A) => y,
   })).apply x = x := \refl(x);
@@ -338,33 +340,33 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := R].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R] \as Read,
+    @Read.Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -384,33 +386,33 @@ expect = "reject"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R, S: \Set) {
-  \import \root.Families[R := S] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := S].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := S] \as Families,
+    @Readers[R := S] \as Read,
+    @Readers[R := R].Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -433,35 +435,39 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Indices[] \as Indices;
-  \import \root.Base[R := R] \as Types;
+  \import {
+    @Indices[] \as Indices,
+    @Base[R := R] \as Types,
+  };
   \structure Family := {
-    Carrier: Indices.Index -> \Set,
-    maps: \forall (n: Indices.Index) -> Types.Maps (Carrier n),
+    Carrier: @Indices.Index -> \Set,
+    maps: \forall (n: @Indices.Index) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
 }
 \module Readers(R: \Set) {
-  \import \root.Indices[] \as Indices;
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: Indices.Index) -> P.family.Carrier n;
-  }
+  \import {
+    @Indices[] \as Indices,
+    @Families[R := R] \as Families,
+  };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: @Indices.Index) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := R].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R] \as Read,
+    @Read.Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -484,35 +490,39 @@ expect = "reject"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Indices[] \as Indices;
-  \import \root.Base[R := R] \as Types;
+  \import {
+    @Indices[] \as Indices,
+    @Base[R := R] \as Types,
+  };
   \structure Family := {
-    Carrier: Indices.Index -> \Set,
-    maps: \forall (n: Indices.Index) -> Types.Maps (Carrier n),
+    Carrier: @Indices.Index -> \Set,
+    maps: \forall (n: @Indices.Index) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
 }
 \module Readers(R: \Set) {
-  \import \root.Indices[] \as Indices;
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: Indices.Index) -> P.family.Carrier n;
-  }
+  \import {
+    @Indices[] \as Indices,
+    @Families[R := R] \as Families,
+  };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: @Indices.Index) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R, S: \Set) {
-  \import \root.Families[R := S] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := S].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := S] \as Families,
+    @Readers[R := S] \as Read,
+    @Readers[R := R].Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -532,34 +542,34 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := R].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
-    \definition recovered: \root.Readers[R := R].Of[P := P].Data := sequence.data;
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R] \as Read,
+    @Read.Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
+    \definition recovered: @Read.Data P := sequence.data;
   }
 }
 ```
@@ -579,37 +589,34 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
-  \module Pair(A, B: FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> A.family.Carrier n -> B.family.Carrier n;
-  }
+  \definition PairData[A, B: FamilyGroup]: \Set := \forall (n: R) -> A.family.Carrier n -> B.family.Carrier n;
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
-    \definition MapType[P, Q: Families.FamilyGroup]: \Set := \root.Families[R := R].Pair[A := P, B := Q].Data;
+    \definition MapType[P, Q: @Families.FamilyGroup]: \Set := @Families.PairData P Q;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
+      group: @Families.FamilyGroup,
       data: MapType group group,
     };
-    \definition make[P: Families.FamilyGroup][p: MapType P P]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: MapType P P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: Families.Pair[A := P, B := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R].Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Families.PairData P P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -629,37 +636,34 @@ expect = "reject"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
-  \module Pair(A, B: FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> A.family.Carrier n -> B.family.Carrier n;
-  }
+  \definition PairData[A, B: FamilyGroup]: \Set := \forall (n: R) -> A.family.Carrier n -> B.family.Carrier n;
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
-    \definition MapType[P, Q: Families.FamilyGroup]: \Set := \root.Families[R := R].Pair[A := P, B := Q].Data;
+    \definition MapType[P, Q: @Families.FamilyGroup]: \Set := @Families.PairData P Q;
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
+      group: @Families.FamilyGroup,
       data: MapType group group,
     };
-    \definition make[P: Families.FamilyGroup][p: MapType P P]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: MapType P P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R, S: \Set) {
-  \import \root.Families[R := S] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: Families.Pair[A := P, B := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
+  \import {
+    @Families[R := S] \as Families,
+    @Readers[R := R].Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Families.PairData P P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
   }
 }
 ```
@@ -679,38 +683,38 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
   \structure Data[family: Family]: \Set := { read: \forall (n: R) -> family.Carrier n };
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
-    \definition makeFamily[P: Families.FamilyGroup]: Families.Family := Families.Family {
+    \definition makeFamily[P: @Families.FamilyGroup]: @Families.Family := @Families.Family {
       Carrier := P.family.Carrier, maps := P.family.maps,
     };
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := R].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
-    \definition data: Families.Data[Packing.makeFamily P] := Families.Data[Packing.makeFamily P] { read := p };
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R] \as Read,
+    @Read.Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
+    \definition data: @Families.Data[@Packing.makeFamily P] := @Families.Data[@Packing.makeFamily P] { read := p };
   }
 }
 ```
@@ -730,10 +734,10 @@ expect = "accept"
   \definition Maps[V: \Set]: \Set := R -> V;
 }
 \module Families(R: \Set) {
-  \import \root.Base[R := R] \as Types;
+  \import { @Base[R := R] \as Types };
   \structure Family := {
     Carrier: R -> \Set,
-    maps: \forall (n: R) -> Types.Maps (Carrier n),
+    maps: \forall (n: R) -> @Types.Maps (Carrier n),
   };
   \structure FamilyGroup := { family: Family };
   \module Consume(family: Family) {
@@ -741,30 +745,30 @@ expect = "accept"
   }
 }
 \module Readers(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \module Of(P: Families.FamilyGroup) {
-    \definition Data: \Set := \forall (n: R) -> P.family.Carrier n;
-  }
+  \import { @Families[R := R] \as Families };
+  \definition Data[P: @Families.FamilyGroup]: \Set := \forall (n: R) -> P.family.Carrier n;
   \module Packing {
-    \import \root.Readers[R := R] \as Readers;
-    \definition makeFamily[P: Families.FamilyGroup]: Families.Family := Families.Family {
+    \definition makeFamily[P: @Families.FamilyGroup]: @Families.Family := @Families.Family {
       Carrier := P.family.Carrier, maps := P.family.maps,
     };
     \structure PackedFamily := {
-      group: Families.FamilyGroup,
-      data: Readers.Of[P := group].Data,
+      group: @Families.FamilyGroup,
+      data: Data group,
     };
-    \definition make[P: Families.FamilyGroup][p: Readers.Of[P := P].Data]: PackedFamily :=
+    \definition make[P: @Families.FamilyGroup][p: Data P]: PackedFamily :=
       PackedFamily { group := P, data := p };
   }
 }
 \module Use(R: \Set) {
-  \import \root.Families[R := R] \as Families;
-  \import \root.Readers[R := R].Packing[] \as Packing;
-  \module Of(P: Families.FamilyGroup, p: \root.Readers[R := R].Of[P := P].Data) {
-    \definition sequence: Packing.PackedFamily := Packing.make P p;
-    \import Families.Consume[family := Packing.makeFamily P] \as Consumed;
-    \definition data: Consumed.Data := p;
+  \import {
+    @Families[R := R] \as Families,
+    @Readers[R := R] \as Read,
+    @Read.Packing[] \as Packing,
+  };
+  \module Of(P: @Families.FamilyGroup, p: @Read.Data P) {
+    \import { @Families.Consume[family := @Packing.makeFamily P] \as Consumed };
+    \definition sequence: @Packing.PackedFamily := @Packing.make P p;
+    \definition data: @Consumed.Data := p;
   }
 }
 ```
@@ -784,12 +788,8 @@ expect = "accept"
   \structure Bundle := { Carrier: \Set, };
 }
 \module Family(I: \Set, types: I -> \Set) {
-  \import \root.Shapes[] \as Shapes;
-  \module At(i: I) {
-    \definition Carrier: \Set := types i;
-    \definition bundle: Shapes.Bundle := Shapes.Bundle { Carrier := Carrier };
-  }
-  \definition bundle[i: I]: Shapes.Bundle := At[i := i].bundle;
+  \import { @Shapes[] \as Shapes };
+  \definition bundle[i: I]: @Shapes.Bundle := @Shapes.Bundle { Carrier := types i };
   \module Client(j, k: I, x: types j, y: types k) {
     \definition left: (bundle j).Carrier := x;
     \definition right: (bundle k).Carrier := y;
@@ -799,8 +799,8 @@ expect = "accept"
   }
 }
 \module Consumer(J: \Set, family: J -> \Set) {
-  \import \root.Family[I := J, types := family] \as F;
-  \definition identity[j: J][x: family j]: (F.bundle j).Carrier := x;
+  \import { @Family[I := J, types := family] \as F };
+  \definition identity[j: J][x: family j]: (@F.bundle j).Carrier := x;
 }
 ```
 
@@ -819,12 +819,8 @@ expect = "reject"
   \structure Bundle := { Carrier: \Set, };
 }
 \module Family(I: \Set, types: I -> \Set) {
-  \import \root.Shapes[] \as Shapes;
-  \module At(i: I) {
-    \definition Carrier: \Set := types i;
-    \definition bundle: Shapes.Bundle := Shapes.Bundle { Carrier := Carrier };
-  }
-  \definition bundle[i: I]: Shapes.Bundle := At[i := i].bundle;
+  \import { @Shapes[] \as Shapes };
+  \definition bundle[i: I]: @Shapes.Bundle := @Shapes.Bundle { Carrier := types i };
   \module Client(j, k: I, x: types j, y: types k) {
     \definition left: (bundle j).Carrier := x;
     \definition right: (bundle k).Carrier := x;
@@ -834,7 +830,7 @@ expect = "reject"
   }
 }
 \module Consumer(J: \Set, family: J -> \Set) {
-  \import \root.Family[I := J, types := family] \as F;
-  \definition identity[j: J][x: family j]: (F.bundle j).Carrier := x;
+  \import { @Family[I := J, types := family] \as F };
+  \definition identity[j: J][x: family j]: (@F.bundle j).Carrier := x;
 }
 ```

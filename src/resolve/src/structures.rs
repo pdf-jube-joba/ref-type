@@ -144,25 +144,6 @@ pub(in crate::resolver) fn substitute_in_place<T: Borrow<SExp>>(
 }
 
 fn substitute_node<T: Borrow<SExp>>(node: &mut SExp, values: &HashMap<BindingId, T>) -> bool {
-    if let SExp::AccessPath {
-        access:
-            LocalAccess::Named {
-                access,
-                child,
-                span,
-            },
-        parameters,
-    } = node
-        && let Some(value) = access.1.and_then(|id| values.get(&id)).map(Borrow::borrow)
-    {
-        *node = SExp::MemberAccess {
-            base: Box::new(value.clone()),
-            field: child.clone(),
-            parameters: parameters.clone(),
-            span: *span,
-        };
-        return true;
-    }
     if let SExp::ProgramValueReference {
         access: LocalAccess::Current { access, .. } | LocalAccess::Resolved { access, .. },
     } = node
@@ -844,10 +825,6 @@ impl Resolver {
                 parameters,
                 ..
             } if parameters.is_empty() => Some(((**base).clone(), field)),
-            SExp::AccessPath {
-                access: LocalAccess::Named { access, child, .. },
-                parameters,
-            } if parameters.is_empty() => Some((variable(access.clone()), child)),
             _ => None,
         };
         if let Some((base, field)) = projection

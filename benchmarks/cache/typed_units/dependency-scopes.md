@@ -1,5 +1,7 @@
 # Independent dependency scopes
 
+This report records the independent-unit design and measurements at checker commit `71ae50109099ed16d83ad65ca5065d5339df965a`, before ordered imports.
+
 A focused check can finish checking a dependency long before it finishes the consumer. The checker now publishes a reusable typed artifact at each verified external source closure. This also works on a first check with an empty cache. No checkpoint interval or cache-mode flag is required.
 
 For example, checking `B.Proof` can publish `A.Outer.Family.Inner` before assembling `B`'s environment. The artifact represents the parameterized source module with its enclosing parameters. A second consumer can choose a different alias or outer argument. Its applications, including the module arguments and resulting types, still go through the checker. A complete external package has priority when available. Only a successful whole-package build publishes a complete package artifact.
@@ -16,7 +18,7 @@ The format lives under `typed-units-v2/`. The first check rebuilds its inputs an
 
 ## Reproduction
 
-Build a release binary from this checkout. Use a fresh disposable libraries checkout at `8606c3c99e709a27ef60b1b6de4abfe0db60ca7e`. Each output directory in the commands below must be new. The fan-out comparison uses the official Linux x86-64 v0.1.4 binary as its baseline. The checker branch started at `07efab5c443ff3dd12e075e4f18ba252aa2676a7`.
+To reproduce the historical measurements below, build the release binary and run the harnesses from checker commit `71ae50109099ed16d83ad65ca5065d5339df965a`. The current fan-out generator uses ordered imports and requires two CLIs that accept that syntax. Use a fresh disposable libraries checkout at `8606c3c99e709a27ef60b1b6de4abfe0db60ca7e`. Each output directory in the commands below must be new. The fan-out comparison uses the official Linux x86-64 v0.1.4 binary as its baseline. The checker branch started at `07efab5c443ff3dd12e075e4f18ba252aa2676a7`.
 
 ```sh
 cargo build -p cli --release --locked

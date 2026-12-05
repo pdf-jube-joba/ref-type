@@ -65,19 +65,25 @@ expect = "accept"
   \definition result: A^ := \squash[_](boxed);
 }
 \module Source(A: \VType, a: A, x: \U(\F(A))) {
+  \import { @Holder[A := A, boxed := \box[\F(A)](\bind y: A <- \force x \in \return a)] \as Forward };
   \definition boxed: \Box[\F(A)] :=
     \box[_](\bind y: A <- \force x \in \return a);
   \definition result: \squash[_](boxed) = a^ := \refl(a^);
-  \import \root.Holder[A := A, boxed := boxed] \as Forward;
-  \definition forwarded: Forward.result = a^ := \refl(a^);
+  \definition forwarded: @Forward.result = a^ := \refl(a^);
+}
+\module ConsumerTypes {
+  \inductive Bit: \VType := | zero: Bit | one: Bit;
 }
 \module Consumer {
-  \inductive Bit: \VType := | zero: Bit | one: Bit;
-  \import \root.Source[A := Bit, a := Bit::zero, x := \thunk (\return Bit::one)] \as Zero;
-  \import \root.Source[A := Bit, a := Bit::one, x := \thunk (\return Bit::zero)] \as One;
-  \definition zero: \squash[_](Zero.boxed) = Bit^::zero := Zero.result;
-  \definition one: \squash[_](One.boxed) = Bit^::one := One.result;
-  \definition forwarded: Bit^::one = Bit^::one := One.forwarded;
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @Source[A := @Inputs.Bit, a := @Inputs.Bit::zero, x := \thunk (\return @Inputs.Bit::one)] \as Zero,
+    @Source[A := @Inputs.Bit, a := @Inputs.Bit::one, x := \thunk (\return @Inputs.Bit::zero)] \as One,
+  };
+  \definition Bit: \VType := @Inputs.Bit;
+  \definition zero: \squash[_](@Zero.boxed) = @Inputs.Bit^::zero := @Zero.result;
+  \definition one: \squash[_](@One.boxed) = @Inputs.Bit^::one := @One.result;
+  \definition forwarded: @Inputs.Bit^::one = @Inputs.Bit^::one := @One.forwarded;
 }
 ```
 

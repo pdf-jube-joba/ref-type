@@ -102,19 +102,25 @@ expect = "accept"
 }
 
 \module AliasClient(A: \Set, x: A) {
-  \import \root.AliasLibrary[A := A, x := x] \as L;
-  \definition Equal[y: A]: _ := L.Equal[y];
+  \import { @AliasLibrary[A := A, x := x] \as L };
+  \definition Equal[y: A]: _ := @L.Equal[y];
   \definition self: Equal[x] := \refl(x);
-  \definition applied: L.Applied[A, x, \fun (a, b: A) => a = b] := \refl(x);
-  \definition value: L.Element := L.Value;
-  \definition nominal: value = L.Unit::unit := \refl(value);
-  \definition relation[B: \Set][r: L.Relation[B]][y: B]: \Prop := r x y;
+  \definition applied: @L.Applied[A, x, \fun (a, b: A) => a = b] := \refl(x);
+  \definition value: @L.Element := @L.Value;
+  \definition nominal: value = @L.Unit::unit := \refl(value);
+  \definition relation[B: \Set][r: @L.Relation[B]][y: B]: \Prop := r x y;
 }
 
-\module AliasUse {
+\module AliasUseTypes {
   \inductive Unit: \Set := | unit: Unit;
-  \import \root.AliasClient[A := Unit, x := Unit::unit] \as C;
-  \definition self: C.Equal[Unit::unit] := C.self;
+}
+\module AliasUse {
+  \import {
+    @AliasUseTypes[] \as Inputs,
+    @AliasClient[A := @Inputs.Unit, x := @Inputs.Unit::unit] \as C,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition self: @C.Equal[Unit::unit] := @C.self;
 }
 ```
 
@@ -180,12 +186,18 @@ expect = "accept"
   };
   \definition onNil: copy empty = empty := \refl(empty);
 }
-\module Use {
+\module UseTypes {
   \inductive Unit: \Set := | unit: Unit;
-  \import \root.Lists[A := Unit] \as L;
-  \definition Values: \Set := L.Alias;
+}
+\module Use {
+  \import {
+    @UseTypes[] \as Inputs,
+    @Lists[A := @Inputs.Unit] \as L,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition Values: \Set := @L.Alias;
   \definition singleton: Values := Values::cons Unit::unit Values::nil;
-  \definition onCons: L.copy singleton = singleton := \refl(singleton);
+  \definition onCons: @L.copy singleton = singleton := \refl(singleton);
 }
 ```
 

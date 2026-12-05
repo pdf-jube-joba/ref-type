@@ -677,6 +677,8 @@ impl Session {
         r.next_expression = ends[3];
         r.next_hygiene.set(ends[4]);
         r.reference_occurrences.get_mut().clear();
+        r.root_order
+            .extend(package.roots.iter().map(|root| root.id));
         self.roots.extend(package.roots);
         Ok(())
     }
@@ -711,13 +713,13 @@ mod tests {
         \macro identity($value) := (\fun (x: T) => $value);
     }";
     const B: &str = r"\module B {
-        \import \root.A[] \as A;
-        \use A.identity \as identity;
-        \definition b: _ := identity!{A.T};
+        \import { @A[] \as A };
+        \use { @A.identity \as identity };
+        \definition b: _ := identity!{@A.T};
     }";
     const C: &str = r"\module C {
-        \import \root.A[] \as A;
-        \definition c: _ := A.T;
+        \import { @A[] \as A };
+        \definition c: _ := @A.T;
     }";
     const NOISE: &str = r"\module Noise {
         \definition unrelated[x: \Set]: \Set := x;
@@ -801,10 +803,9 @@ mod tests {
         append(
             &mut combined,
             r"\module D {
-            \import \root.B[] \as B;
-            \import \root.C[] \as C;
-            \use B.identity \as identity;
-            \definition d: _ := identity!{C.c};
+            \import { @B[] \as B, @C[] \as C };
+            \use { @B.identity \as identity };
+            \definition d: _ := identity!{@C.c};
         }",
         );
         let roots: Vec<_> = combined.roots.iter().map(|m| m.name.as_str()).collect();

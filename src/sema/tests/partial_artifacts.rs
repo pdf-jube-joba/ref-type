@@ -27,9 +27,9 @@ fn snapshot() -> SourceSnapshot {
         "/partial/app/ref.toml",
         "[package]\nname='app'\n[dependencies]\nbase={path='../base'}\n",
     );
-    snapshot.insert("/partial/app/src/root.ref",r"\module Main { \import base.Left[] \as L; \import base.Right[] \as R; \import base.Common[] \as B; \definition left: B.Unit := L.value; \definition right: B.Unit := R.value; \infer right; }");
+    snapshot.insert("/partial/app/src/root.ref",r"\module Main { \import { base.Left[] \as L, base.Right[] \as R, base.Common[] \as B }; \definition left: @B.Unit := @L.value; \definition right: @B.Unit := @R.value; \infer right; }");
     snapshot.insert("/partial/base/ref.toml", "[package]\nname='base'\n");
-    snapshot.insert("/partial/base/src/root.ref",r"\module Common { \inductive Unit: \Set := | unit: Unit; } \module Left { \import \root.Common[] \as C; \definition value: C.Unit := C.Unit::unit; } \module Right { \import \root.Common[] \as C; \definition value: C.Unit := C.Unit::unit; }");
+    snapshot.insert("/partial/base/src/root.ref",r"\module Common { \inductive Unit: \Set := | unit: Unit; } \module Left { \import { @Common[] \as C }; \definition value: @C.Unit := @C.Unit::unit; } \module Right { \import { @Common[] \as C }; \definition value: @C.Unit := @C.Unit::unit; }");
     snapshot
 }
 #[test]
@@ -108,8 +108,8 @@ fn changed_macro_order_in_provider_rejects_unchanged_consumer_and_generic_child(
     snapshot.insert(
         "/precedence/app/src/root.ref",
         r"\module Proof(A: \Set(0), B: \Set(0), a: A, b: B) {
-        \import base.Priority[A := A, B := B, a := a, b := b].Child[] \as C;
-        \definition valid: A := C.chosen; \infer valid;
+        \import { base.Priority[A := A, B := B, a := a, b := b].Child[] \as C };
+        \definition valid: A := @C.chosen; \infer valid;
     }",
     );
     let path = ["app".into(), "Proof".into()];
@@ -149,15 +149,15 @@ fn a_transitive_package_edit_invalidates_the_generic_provider() {
     source.insert(filename, definitions);
     source.insert(
         "/chain/provider/src/root.ref",
-        r"\module Interface { \import origin.Source[] \as S;
+        r"\module Interface { \import { origin.Source[] \as S };
         \module Generic(P: \Prop) {
-            \definition witness: S.chosen = S.Two::a := \refl(S.Two::a);
+            \definition witness: @S.chosen = @S.Two::a := \refl(@S.Two::a);
         } }",
     );
     source.insert(
         "/chain/app/src/root.ref",
         r"\module Proof(P: \Prop) {
-        \import provider.Interface[].Generic[P := P] \as G; \infer G.witness; }",
+        \import { provider.Interface[].Generic[P := P] \as G }; \infer @G.witness; }",
     );
     let path = ["app".into(), "Proof".into()];
     let mut seed = Database::with_cache(&cache.0);

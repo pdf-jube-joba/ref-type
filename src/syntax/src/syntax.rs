@@ -227,7 +227,7 @@ pub enum ModuleItem {
         after: SExp,
     },
     UseMacro {
-        path: ModuleInstantiatePath,
+        import_name: Identifier,
         macro_name: Identifier,
         name: Identifier,
     },
@@ -265,14 +265,15 @@ pub type ModuleCall = (Identifier, Vec<(Identifier, SExp)>);
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum ModuleInstantiatePath {
-    FromCurrent {
-        back_parent: usize,
+    Visible {
         calls: Vec<ModuleCall>,
     },
-    FromRoot {
+    Package {
+        declared: bool,
+        package: Identifier,
         calls: Vec<ModuleCall>,
     },
-    FromImport {
+    Alias {
         import_name: Identifier,
         calls: Vec<ModuleCall>,
     },
@@ -507,11 +508,6 @@ pub enum Bind {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 // some access path to access defined constant or inductive type
 pub enum LocalAccess {
-    Instantiated {
-        span: SourceSpan,
-        path: Box<ModuleInstantiatePath>,
-        child: Identifier,
-    },
     // accessing inductive type or defined constant
     Current {
         span: SourceSpan,
@@ -527,10 +523,9 @@ pub enum LocalAccess {
 impl std::fmt::Display for LocalAccess {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Instantiated { child, .. } => write!(formatter, "<module>.{}", child.as_str()),
             Self::Current { access, .. } => formatter.write_str(access.as_str()),
             Self::Named { access, child, .. } => {
-                write!(formatter, "{}.{}", access.as_str(), child.as_str())
+                write!(formatter, "@{}.{}", access.as_str(), child.as_str())
             }
         }
     }
@@ -1329,9 +1324,7 @@ pub enum Statement {
 impl LocalAccess {
     pub fn span(&self) -> SourceSpan {
         match self {
-            Self::Instantiated { span, .. }
-            | Self::Current { span, .. }
-            | Self::Named { span, .. } => *span,
+            Self::Current { span, .. } | Self::Named { span, .. } => *span,
         }
     }
 }

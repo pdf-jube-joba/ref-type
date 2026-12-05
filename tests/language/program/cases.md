@@ -146,9 +146,15 @@ expect = "reject"
 
 ```ref file=src/root.ref
 \module Source(X: \VType, x: X) {}
-\module Bad {
+\module BadTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Source[X := Unit, x := Unit] \as S;
+}
+\module Bad {
+  \import {
+    @BadTypes[] \as Inputs,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit] \as S,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
 }
 ```
 
@@ -164,10 +170,17 @@ expect = "reject"
 
 ```ref file=src/root.ref
 \module Source(X: \VType, x: X) {}
-\module Bad {
+\module BadTypes {
   \inductive Left: \VType := | left: Left;
   \inductive Right: \VType := | right: Right;
-  \import \root.Source[X := Left, x := Right::right] \as S;
+}
+\module Bad {
+  \import {
+    @BadTypes[] \as Inputs,
+    @Source[X := @Inputs.Left, x := @Inputs.Right::right] \as S,
+  };
+  \definition Left: \VType := @Inputs.Left;
+  \definition Right: \VType := @Inputs.Right;
 }
 ```
 

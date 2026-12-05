@@ -17,10 +17,15 @@ expect = "reject"
   \module Parameter(A: \Set) {
     \structure Marker := {};
   }
-  \import .Parameter[A := Unit] \as First;
-  \import .Parameter[A := Other] \as Second;
-  \definition marker: First.Marker := First.Marker {};
-  \definition bad: Second.Marker := marker;
+}
+\module Compare {
+  \import {
+    @AmbientSignature[] \as Ambient,
+    @Ambient.Parameter[A := @Ambient.Unit] \as First,
+    @Ambient.Parameter[A := @Ambient.Other] \as Second,
+  };
+  \definition marker: @First.Marker := @First.Marker {};
+  \definition bad: @Second.Marker := marker;
 }
 ```
 
@@ -59,7 +64,12 @@ expect = "reject"
   \structure Empty[A: \Set] := {};
   \definition other: Empty[Other] := Empty[Other] {};
   \module Use(t: Empty[Unit]) {}
-  \import .Use[t := other] \as Bad;
+}
+\module Compare {
+  \import {
+    @EmptyImport[] \as E,
+    @E.Use[t := @E.other] \as Bad,
+  };
 }
 ```
 
@@ -198,12 +208,12 @@ expect = "accept"
 }
 
 \module ContextualImports(A: \Set, a: A, P: \Prop, p: P) {
-  \import \root.ContextualDefinitions[A := A, a := a, P := P, p := p] \as D;
-  \definition chosen: A := D.choose p a;
-  \definition partiallyApplied: A -> A := D.choose p;
+  \import { @ContextualDefinitions[A := A, a := a, P := P, p := p] \as D };
+  \definition chosen: A := @D.choose p a;
+  \definition partiallyApplied: A -> A := @D.choose p;
   \definition computes: partiallyApplied a = a := \refl(a);
-  \definition associated: D.Holder[A]::choose p a = a := \refl(a);
-  \definition family: D.Holder[A]::Relation := \fun(x, y: A) => x = y;
+  \definition associated: @D.Holder[A]::choose p a = a := \refl(a);
+  \definition family: @D.Holder[A]::Relation := \fun(x, y: A) => x = y;
   \definition familyProof: family a a := \refl(a);
 }
 ```
@@ -277,8 +287,7 @@ expect = "accept"
   \module UseTag(t: Tag[Unit]) {
     \definition value: Unit := t.value;
   }
-  \import .UseTag[t := tag] \as Used;
-  \definition tagProof: Used.value = Unit::unit := \refl(Unit::unit);
+
   \definition choiceProof: (choose Equality Unit).R Unit::unit Unit::unit := \refl(Unit::unit);
   \definition identity[d: ProgramData]: d.T := d.value;
   \definition extractedProgramValue: PUnit := identity Data;
@@ -294,8 +303,7 @@ expect = "accept"
   \module AbstractTag(A: \Set, t: Tag[A]) {
     \definition value: A := t.value;
   }
-  \import .AbstractTag[A := Unit, t := tag] \as AbstractUsed;
-  \definition abstractTagProof: AbstractUsed.value = Unit::unit := \refl(Unit::unit);
+
   \structure Witness[A: \Set]: \Set := { value: A, };
   \definition witnessExists: \exists Witness[Unit] := \exact(Witness[Unit] { value := Unit::unit, }, Witness[Unit]);
 
@@ -310,10 +318,19 @@ expect = "accept"
   \module Parametric(A: \Set) {
     \structure Marker := {};
   }
-  \import .Parametric[A := Unit] \as First;
-  \import .Parametric[A := Unit] \as Second;
-  \definition firstMarker: First.Marker := First.Marker {};
-  \definition secondMarker: Second.Marker := firstMarker;
+}
+\module SignatureInstances {
+  \import {
+    @StructureSignatures[] \as S,
+    @S.UseTag[t := @S.tag] \as Used,
+    @S.AbstractTag[A := @S.Unit, t := @S.tag] \as AbstractUsed,
+    @S.Parametric[A := @S.Unit] \as First,
+    @S.Parametric[A := @S.Unit] \as Second,
+  };
+  \definition firstMarker: @First.Marker := @First.Marker {};
+  \definition secondMarker: @Second.Marker := firstMarker;
+  \definition tagProof: @Used.value = @S.Unit::unit := \refl(@S.Unit::unit);
+  \definition abstractTagProof: @AbstractUsed.value = @S.Unit::unit := \refl(@S.Unit::unit);
 }
 ```
 
@@ -338,32 +355,36 @@ expect = "accept"
   }
   \module Maps(C, D: FamilyGroup) {
     \definition Map: \Set := \forall (n: Nat) -> C.family.Carrier n -> D.family.Carrier n;
-    \module Child(f: Map) {
-      \import \parent.\parent.Extend[C := C] \as Source;
-      \import \parent.\parent.Extend[C := D] \as Target;
-      \import \parent.\parent.Maps[C := Source.group, D := Target.group] \as Result;
-      \definition copy: Result.Map := f;
-    }
+  }
+  \module Mapping(C, D: FamilyGroup) {
+    \import {
+      @Extend[C := C] \as Source,
+      @Extend[C := D] \as Target,
+      @Maps[C := @Source.group, D := @Target.group] \as Result,
+      @Maps[C := C, D := D] \as Original,
+    };
+    \definition copy[f: @Original.Map]: @Result.Map := f;
   }
 }
 \module Make(A: \Set) {
-  \import \parent.Families[] \as Types;
-  \module At(n: Types.Nat) {
-    \definition Carrier: \Set := A;
-  }
-  \definition Carrier[n: Types.Nat]: \Set := At[n := n].Carrier;
-  \definition family: Types.Family := Types.Family { Carrier := Carrier };
-  \definition group: Types.FamilyGroup := Types.FamilyGroup { family := family };
-  \import Types.Extend[C := group] \as Extended;
-  \definition extended: Types.FamilyGroup := Extended.group;
+  \import { @Families[] \as Types };
+  \definition Carrier[n: @Types.Nat]: \Set := A;
+  \definition family: @Types.Family := @Types.Family { Carrier := Carrier };
+  \definition group: @Types.FamilyGroup := @Types.FamilyGroup { family := family };
+
 }
 \module Use(A, B: \Set) {
-  \import \parent.Families[] \as Types;
-  \import \parent.Make[A := A] \as Source;
-  \import \parent.Make[A := B] \as Target;
-  \import Types.Maps[C := Source.group, D := Target.group] \as Maps;
-  \import Types.Maps[C := Source.extended, D := Target.extended] \as Result;
-  \definition direct[f: A -> B]: Maps.Map := \fun (n: Types.Nat) => f;
-  \definition copied[f: A -> B]: Result.Map := Maps.Child[f := direct f].copy;
+  \import {
+    @Families[] \as Types,
+    @Make[A := A] \as Source,
+    @Make[A := B] \as Target,
+    @Types.Maps[C := @Source.group, D := @Target.group] \as Maps,
+    @Types.Extend[C := @Source.group] \as ExtendedSource,
+    @Types.Extend[C := @Target.group] \as ExtendedTarget,
+    @Types.Maps[C := @ExtendedSource.group, D := @ExtendedTarget.group] \as Result,
+    @Types.Mapping[C := @Source.group, D := @Target.group] \as Mapping,
+  };
+  \definition direct[f: A -> B]: @Maps.Map := \fun (n: @Types.Nat) => f;
+  \definition copied[f: A -> B]: @Result.Map := @Mapping.copy (direct f);
 }
 ```

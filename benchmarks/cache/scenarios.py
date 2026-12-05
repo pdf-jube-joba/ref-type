@@ -20,7 +20,7 @@ def sibling_coverage(report):
 def sibling_edits(measurements, root):
     package(root, "dep", [], r"\module Core { \definition P: \Prop := \forall (P: \Prop) -> P -> P; }")
     entry = package(root, "app", ["dep"], "\\module Left;\n\\module Right;\n")
-    body = "\\import dep.Core[] \\as Shared;\n\\definition id[{0}: Shared.P]: Shared.P := {0};\n"
+    body = "\\import {{ dep.Core[] \\as Shared }};\n\\definition id[{0}: @Shared.P]: @Shared.P := {0};\n"
     leaves = {name: entry / "src" / (name + ".ref") for name in ("Left", "Right")}
     for edited in leaves:
         cache = root / ("cache-" + edited.lower())
@@ -48,9 +48,9 @@ def run(args):
         previous = "base"
         for index in range(args.depth):
             name = f"layer{index}"
-            package(root, name, [previous], rf"\module Core {{ \import {previous}.Core[] \as D; \definition P: \Prop := D.P; }}")
+            package(root, name, [previous], rf"\module Core {{ \import {{ {previous}.Core[] \as D }}; \definition P: \Prop := @D.P; }}")
             previous = name
-        body = rf"\module Main {{ \import {previous}.Core[] \as D; \definition P: \Prop := D.P; \infer P; }}"
+        body = rf"\module Main {{ \import {{ {previous}.Core[] \as D }}; \definition P: \Prop := @D.P; \infer P; }}"
         entry = package(root, "app", [previous], body)
         other = package(root, "other", [previous], body)
         for label, path in [("cold", entry), ("warm", entry), ("other-consumer", other)]:
@@ -60,8 +60,8 @@ def run(args):
         (leaf / "src/root.ref").write_text(r"\module Core { \definition P: \Prop := \forall (Q: \Prop) -> Q -> Q; }")
         measurements.run("dependency-edit", entry, cache)
         for branch in ("left", "right"):
-            package(root, branch, ["base"], r"\module Core { \import base.Core[] \as D; \definition P: \Prop := D.P; }")
-        body = r"\module Main { \import left.Core[] \as L; \import right.Core[] \as R; \definition P: \Prop := L.P; \definition Q: \Prop := R.P; }"
+            package(root, branch, ["base"], r"\module Core { \import { base.Core[] \as D }; \definition P: \Prop := @D.P; }")
+        body = r"\module Main { \import { left.Core[] \as L, right.Core[] \as R }; \definition P: \Prop := @L.P; \definition Q: \Prop := @R.P; }"
         entry = package(root, "diamond", ["left", "right"], body)
         measurements.run("diamond-cold", entry, cache)
         measurements.run("diamond-warm", entry, cache)

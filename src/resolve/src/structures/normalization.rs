@@ -359,9 +359,12 @@ impl Resolver {
                 let mut checks = Vec::new();
                 self.current_site(3, "temporary");
                 self.next_expression += 1;
-                if let Err(e) =
-                    self.resolve_import_in_scope(path, &mut import_name, &mut checks, locals)
-                {
+                if let Err(e) = self.resolve_import_in_scope(
+                    path,
+                    &mut import_name,
+                    &mut checks,
+                    ImportContext::Specialization(locals),
+                ) {
                     error = Some(e);
                     return false;
                 }
@@ -837,20 +840,6 @@ impl Resolver {
                 return false;
             }
             let projected = match node {
-                SExp::AccessPath {
-                    access:
-                        LocalAccess::Named {
-                            access,
-                            child,
-                            span,
-                        },
-                    parameters,
-                } => Some((
-                    variable(access.clone()),
-                    child.clone(),
-                    parameters.clone(),
-                    *span,
-                )),
                 SExp::InferredProjection { value, field, span } => {
                     Some(((**value).clone(), field.clone(), Vec::new(), *span))
                 }
@@ -960,28 +949,18 @@ impl Resolver {
                                 return false;
                             }
                         }
-                        if matches!(node, SExp::MemberAccess { .. })
-                            || matches!(node, SExp::InferredProjection { .. })
-                            || matches!(&base, SExp::AccessPath { access, .. } if self.front_binding(access, locals).is_some())
-                        {
-                            let mut result = SExp::InferredProjection {
-                                value: Box::new(base),
-                                field,
-                                span,
+                        let mut result = SExp::InferredProjection {
+                            value: Box::new(base),
+                            field,
+                            span,
+                        };
+                        for argument in parameters {
+                            result = SExp::App {
+                                func: Box::new(result),
+                                arg: Box::new(argument),
                             };
-                            for argument in parameters {
-                                result = SExp::App {
-                                    func: Box::new(result),
-                                    arg: Box::new(argument),
-                                };
-                            }
-                            *node = result;
-                        } else if let SExp::AccessPath {
-                            parameters: actual, ..
-                        } = node
-                        {
-                            *actual = parameters;
                         }
+                        *node = result;
                         // Rewalking a nested projection here visits its base
                         // twice at each level, causing exponential expansion.
                         children_normalized = true;

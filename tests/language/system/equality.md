@@ -141,11 +141,9 @@ expect = "accept"
 \definition shadow[a, b: Entry][entry: Marker][same: a = b]: a.value = b.value :=
   \idelim a = b \with entry: Entry => a.value = entry.value
     \by { base: (\fun (marker: Bit) => \refl(a.value)) entry.marker, equality: same };
-\module Read(entry: Entry) {
-  \definition value: Bit := entry.value;
-}
+\definition read[entry: Entry]: Bit := entry.value;
 \definition instantiated[a, b: Entry][same: a = b]: a.value = b.value :=
-  \idelim a = b \with entry: Entry => a.value = Read[entry := entry].value
+  \idelim a = b \with entry: Entry => a.value = read entry
     \by { base: \refl(a.value), equality: same };
 \definition Family[entry: Entry]: \Set := \Cast[Bit] ({ x: Bit \where x = entry.value });
 \definition cast[a, b: Entry][value: Family a][same: a = b]: Family b :=
@@ -175,9 +173,9 @@ expect = "accept"
     \fun (value: _) => \transporteq a \with x: _ => F x \by { base: value };
 }
 \module U(A: \Set, a: A, F: A -> \Set(1)) {
-  \import \root.T[A := A, a := a, F := F] \as T;
+  \import { @T[A := A, a := a, F := F] \as T };
   \definition law: \forall (value: F a) ->
-    (\idelim a = a \with x: _ => F x \by { base: value, equality: \refl a }) = value := T.law;
+    (\idelim a = a \with x: _ => F x \by { base: value, equality: \refl a }) = value := @T.law;
 }
 ```
 

@@ -169,15 +169,11 @@ impl Resolver {
         self.item(&mut item)?;
         if matches!(
             item,
-            ModuleItem::MathMacro { .. } | ModuleItem::UserMacro { .. }
+            ModuleItem::MathMacro { .. }
+                | ModuleItem::UserMacro { .. }
+                | ModuleItem::UseMacro { .. }
         ) {
             return Ok(());
-        }
-        if matches!(item, ModuleItem::UseMacro { .. }) {
-            let Some(import) = self.pending_macro_import.take() else {
-                return Ok(());
-            };
-            item = import;
         }
         if !matches!(item, ModuleItem::ChildModule { .. }) {
             self.order.push(CheckStep::Declaration {

@@ -279,10 +279,8 @@ expect = "accept"
 \module M {
   \inductive Nat: \Set := | zero: Nat | succ: Nat -> Nat;
   \structure Bundle := { Carrier: \Set, point: Carrier };
-  \module At(n: Nat) {
-    \definition point: Nat := n;
-  }
-  \definition term[n: Nat]: Bundle := Bundle { Carrier := Nat, point := At[n := n].point };
+  \definition point[n: Nat]: Nat := n;
+  \definition term[n: Nat]: Bundle := Bundle { Carrier := Nat, point := point n };
   \definition Property[B: Bundle]: \Prop := B.point = B.point;
   \definition proof: \forall (n: Nat) -> Property (term n) :=
     \induction (n: Nat) \return Property (term n) \with {

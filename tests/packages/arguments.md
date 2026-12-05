@@ -11,18 +11,24 @@ expect = "accept"
 ```
 
 ```ref file=src/root.ref
-\module ForwardValueContext {
+\module Units {
   \inductive Unit: \Set := | unit: Unit;
+}
+\module ForwardValueContext {
+  \import { @Units[] \as Base };
+  \definition Unit: \Set := @Base.Unit;
   \module Pass(u: Unit, A: \Set) {
     \definition identity[x: A]: A := x;
   }
   \module Outer(u: Unit) {
+    \import { @Pass[u := u, A := \Cast[@Base.Unit] ({ x: @Base.Unit \where x = u })] \as P };
     \definition Representation: \Set := \Cast[Unit] ({ x: Unit \where x = u });
-    \import \root.ForwardValueContext[].Pass[u := u, A := Representation] \as P;
-    \definition identity[x: Representation]: Representation := P.identity x;
+    \definition identity[x: Representation]: Representation := @P.identity x;
   }
-  \import \root.ForwardValueContext[].Outer[u := Unit::unit] \as O;
-  \definition identity[x: O.Representation]: O.Representation := O.identity x;
+  \module Check {
+    \import { @Outer[u := @Base.Unit::unit] \as O };
+    \definition identity[x: @O.Representation]: @O.Representation := @O.identity x;
+  }
 }
 ```
 
@@ -41,14 +47,21 @@ expect = "accept"
   \module Pass(K: \Set, A: \Set) {
     \definition identity[x: A]: A := x;
   }
-  \module Outer(K: \Set) {
+  \module OuterTypes(K: \Set) {
     \inductive Unit: \Set := | unit: Unit;
-    \import \root.ForwardTypeContext[].Pass[K := K, A := Unit] \as P;
-    \definition identity[x: Unit]: Unit := P.identity x;
   }
-  \inductive Tag: \Set := | zero: Tag;
-  \import \root.ForwardTypeContext[].Outer[K := Tag] \as O;
-  \definition identity[x: O.Unit]: O.Unit := O.identity x;
+  \module Outer(K: \Set) {
+    \import {
+      @OuterTypes[K := K] \as Inputs,
+      @Pass[K := K, A := @Inputs.Unit] \as P,
+    };
+    \definition Unit: \Set := @Inputs.Unit;
+    \definition identity[x: Unit]: Unit := @P.identity x;
+  }
+  \module Check(Tag: \Set) {
+    \import { @Outer[K := Tag] \as O };
+    \definition identity[x: @O.Unit]: @O.Unit := @O.identity x;
+  }
 }
 ```
 
@@ -75,16 +88,24 @@ expect = "accept"
       \exact(\into[A](x, Representative (ClassOf x)) \by { \refl(ClassOf x) }, Representative (ClassOf x))
     };
   }
-  \module Selected(point: Unit) {
+  \module Refinements(point: Unit) {
     \definition Representation: \Set := \Cast[Unit] ({ x: Unit \where x = point });
     \definition Equivalent[x, y: Representation]: \Prop := x = y;
-    \import \root.DependentClasses[].Quotient[A := Representation, Equivalent := Equivalent] \as Q;
-    \definition Classes: \Set := Q.Carrier;
-    \definition class[x: Representation]: Classes := Q.class x;
   }
-  \import \root.DependentClasses[].Selected[point := Unit::unit] \as Selected;
-  \definition point: Selected.Representation := \into[Unit](Unit::unit, Selected.Representation) \by { \refl(Unit::unit) };
-  \definition value: Selected.Classes := Selected.class point;
+  \module Selected(point: Unit) {
+    \import {
+      @Refinements[point := point] \as R,
+      @Quotient[A := @R.Representation, Equivalent := @R.Equivalent] \as Q,
+    };
+    \definition Representation: \Set := @R.Representation;
+    \definition Classes: \Set := @Q.Carrier;
+    \definition class[x: Representation]: Classes := @Q.class x;
+  }
+  \module Check(u: Unit) {
+    \import { @Selected[point := u] \as Selected };
+    \definition point: @Selected.Representation := \into[Unit](u, @Selected.Representation) \by { \refl(u) };
+    \definition value: @Selected.Classes := @Selected.class point;
+  }
 }
 ```
 
@@ -190,17 +211,26 @@ expect = "accept"
     \definition Type: \Set := A;
     \definition identity[x: A]: A := x;
   }
-  \module Outer(K: \Set) {
+  \module OuterTypes(K: \Set) {
     \inductive Unit: \Set := | unit: Unit;
     \definition Alias: \Set := Unit;
-    \import \root.ImportedDefinitionsPreserveTypesThrough[].Pass[A := Alias] \as P;
-    \import \root.ImportedDefinitionsPreserveTypesThrough[].Pass[A := P.Type] \as Q;
-    \definition identity[x: Unit]: Unit := Q.identity (P.identity x);
   }
-  \inductive Tag: \Set := | zero: Tag;
-  \import \root.ImportedDefinitionsPreserveTypesThrough[].Outer[K := Tag] \as O;
-  \import \root.ImportedDefinitionsPreserveTypesThrough[].Outer[K := Tag] \as O2;
-  \definition identity[x: O.Unit]: O2.Unit := O2.identity (O.identity x);
+  \module Outer(K: \Set) {
+    \import {
+      @OuterTypes[K := K] \as Inputs,
+      @Pass[A := @Inputs.Alias] \as P,
+      @Pass[A := @P.Type] \as Q,
+    };
+    \definition Unit: \Set := @Inputs.Unit;
+    \definition identity[x: Unit]: Unit := @Q.identity (@P.identity x);
+  }
+  \module Check(Tag: \Set) {
+    \import {
+      @Outer[K := Tag] \as O,
+      @Outer[K := Tag] \as O2,
+    };
+    \definition identity[x: @O.Unit]: @O2.Unit := @O2.identity (@O.identity x);
+  }
 }
 ```
 
@@ -219,15 +249,24 @@ expect = "reject"
   \module Pass(A: \Set) {
     \definition identity[x: A]: A := x;
   }
-  \module Outer(K: \Set) {
+  \module OuterTypes(K: \Set) {
     \inductive Unit: \Set := | unit: Unit;
-    \import \root.DifferentOuterArgumentsKeepDistinct[].Pass[A := Unit] \as P;
-    \definition identity[x: Unit]: Unit := P.identity x;
   }
-  \inductive Tag: \Set := | zero: Tag;
-  \import \root.DifferentOuterArgumentsKeepDistinct[].Outer[K := Tag] \as O;
-  \import \root.DifferentOuterArgumentsKeepDistinct[].Outer[K := Tag -> Tag] \as Other;
-  \definition bad[x: O.Unit]: Other.Unit := O.identity x;
+  \module Outer(K: \Set) {
+    \import {
+      @OuterTypes[K := K] \as Inputs,
+      @Pass[A := @Inputs.Unit] \as P,
+    };
+    \definition Unit: \Set := @Inputs.Unit;
+    \definition identity[x: Unit]: Unit := @P.identity x;
+  }
+  \module Check(Tag: \Set) {
+    \import {
+      @Outer[K := Tag] \as O,
+      @Outer[K := Tag -> Tag] \as Other,
+    };
+    \definition bad[x: @O.Unit]: @Other.Unit := @O.identity x;
+  }
 }
 ```
 
@@ -248,14 +287,16 @@ expect = "accept"
     \definition field: \Set := Unit;
   }
   \structure Box: \Set := { field: Unit, };
-  \definition get: Box -> Unit := \block {
-    \fun (x: Box) \then
-    \let y: Box := x \then
-    \let x: Box := y \then
-    \return x.field
-  };
-  \import \root.BlockProjectionObeysShadowingAnd[].x[] \as X;
-  \definition Type: \Set := X.field;
+  \module Inspect {
+    \import { @x[] \as x };
+    \definition Type: \Set := @x.field;
+    \definition get: Box -> Type := \block {
+      \fun (x: Box) \then
+      \let y: Box := x \then
+      \let x: Box := y \then
+      \return x.field
+    };
+  }
 }
 ```
 
@@ -315,17 +356,24 @@ expect = "accept"
   \module Pass(A: \Set) {
     \inductive Token: \Set := | token: Token;
   }
-  \module Outer(K: \Set) {
+  \module OuterTypes(K: \Set) {
     \inductive Unit: \Set := | unit: Unit;
     \definition Alias: \Set := Unit;
-    \import \root.NominalTypesShareConvertibleImport[].Pass[A := Alias] \as P;
-    \import \root.NominalTypesShareConvertibleImport[].Pass[A := Unit] \as Q;
-    \definition Token: \Set := P.Token;
-    \definition convert[x: P.Token]: Q.Token := x;
   }
-  \inductive Tag: \Set := | zero: Tag;
-  \import \root.NominalTypesShareConvertibleImport[].Outer[K := Tag] \as O;
-  \definition identity[x: O.Token]: O.Token := O.convert x;
+  \module Outer(K: \Set) {
+    \import {
+      @OuterTypes[K := K] \as Inputs,
+      @Pass[A := @Inputs.Alias] \as P,
+      @Pass[A := @Inputs.Unit] \as Q,
+    };
+    \definition Unit: \Set := @Inputs.Unit;
+    \definition Token: \Set := @P.Token;
+    \definition convert[x: @P.Token]: @Q.Token := x;
+  }
+  \module Check(Tag: \Set) {
+    \import { @Outer[K := Tag] \as O };
+    \definition identity[x: @O.Token]: @O.Token := @O.convert x;
+  }
 }
 ```
 

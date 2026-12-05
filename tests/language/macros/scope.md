@@ -44,7 +44,7 @@ name = "UnknownMacroNamespace"
 ```
 
 ```ref
-\use missing.some_macro;
+\use { @missing.some_macro };
 ```
 
 ## Definition scope hygiene
@@ -94,12 +94,12 @@ parameters = '''A: \Set(0), x: A, y: A'''
 
 ## Import forward scope
 
-Macro imports are effective throughout the module body.
+A use after the child declaration is rejected.
 
 ```toml case
 id = "import-forward-scope"
 scope = "package"
-expect = "accept"
+expect = "reject"
 ```
 
 ```ref file=src/root.ref
@@ -107,11 +107,11 @@ expect = "accept"
   \macro reflexive($x) := \refl($x);
 }
 \module ImportForwardScope(A: \Set, a: A) {
-  \import \root.Templates[] \as Templates;
+  \import { @Templates[] \as Templates };
   \module Child {
     \definition law: a = a := reflexive!{a};
   }
-  \use Templates.reflexive;
+  \use { @Templates.reflexive };
 }
 ```
 
@@ -130,8 +130,8 @@ expect = "accept"
   \macro reflexive($x) := \refl($x);
 }
 \module ImportInherited(A: \Set, a: A) {
-  \import \root.Templates[] \as Templates;
-  \use Templates.reflexive;
+  \import { @Templates[] \as Templates };
+  \use { @Templates.reflexive };
   \module Child {
     \definition law: a = a := reflexive!{a};
   }
@@ -153,10 +153,10 @@ expect = "accept"
   \macro reflexive($x) := \refl($x);
 }
 \module ImportRepeatedInChild(A: \Set, a: A) {
-  \import \root.Templates[] \as Templates;
-  \use Templates.reflexive;
+  \import { @Templates[] \as Templates };
+  \use { @Templates.reflexive };
   \module Child {
-    \use Templates.reflexive;
+    \use { @Templates.reflexive };
     \definition law: a = a := reflexive!{a};
   }
 }
@@ -180,9 +180,11 @@ expect = "accept"
 }
 
 \module MacroConsumer(A: \Set(0), value: A) {
-    \import \root.MacroProvider[A := A, value := value] \as provider;
-    \use provider.supplied;
-    \use provider.imported_plus;
+  \import { @MacroProvider[A := A, value := value] \as provider };
+  \use {
+    @provider.supplied,
+    @provider.imported_plus,
+  };
 
     \definition named_result: A := supplied!{};
     \definition math_result: A := \(value + value \);
@@ -245,12 +247,14 @@ expect = "accept"
     };
 }
 \module RecursiveConsumer(A: \Set(0), a: A, b: A) {
-    \import \root.RecursiveProvider[A := A, value := a] \as provider;
-    \use provider.keep;
-    \use provider.outer;
-    \use provider.last;
-    \use provider.bind_again;
-    \use provider.save_first;
+  \import { @RecursiveProvider[A := A, value := a] \as provider };
+  \use {
+    @provider.keep,
+    @provider.outer,
+    @provider.last,
+    @provider.bind_again,
+    @provider.save_first,
+  };
     \definition caller_scope: (\fun (x: A) => keep!{x a b}) b = b := \refl(b);
     \definition definition_scope: outer!{b b} = a := \refl(a);
     \definition empty: last!{} = a := \refl(a);
@@ -276,13 +280,13 @@ expect = "accept"
   \macro base_value() := value;
 }
 \module Wrapper(A: \Set(0), value: A) {
-  \import \root.Base[A := A, value := value] \as base;
-  \use base.base_value;
+  \import { @Base[A := A, value := value] \as base };
+  \use { @base.base_value };
   \macro wrapped() := base_value!{};
 }
 \module Consumer(A: \Set(0), value: A) {
-  \import \root.Wrapper[A := A, value := value] \as wrapper;
-  \use wrapper.wrapped;
+  \import { @Wrapper[A := A, value := value] \as wrapper };
+  \use { @wrapper.wrapped };
   \definition result: A := wrapped!{};
 }
 ```
@@ -302,8 +306,8 @@ expect = "accept"
   \macro supplied() := provided;
 }
 \module Consumer(A: \Set(0), B: \Set(0), a: A, provided: B) {
-  \import \root.Provider[A := A, provided := a] \as provider;
-  \use provider.supplied;
+  \import { @Provider[A := A, provided := a] \as provider };
+  \use { @provider.supplied };
   \definition result: A := supplied!{};
 }
 ```
@@ -353,14 +357,15 @@ expect = "accept"
   \macro second(..xs) := \tmatch xs { | () => a | ("next", ..rest) => first!{..rest} };
 }
 \module Consumer(A: \Set, a: A) {
+  \import { @Templates[A := A, a := a] \as T };
+  \use { @T.first \as start };
   \definition law: a = a := \refl(start!{"next" "next" "next"});
-  \use \root.Templates[A := A, a := a].first \as start;
 }
 ```
 
-## Direct use flattens structure arguments
+## Imported macros capture structure arguments
 
-A structure value can be passed as a module argument, making its fields available to a directly used macro.
+An opening import can pass a structure whose fields are captured by a macro selected in the use block.
 
 ```toml case
 id = "direct-use-flattens-structure-arguments"
@@ -370,24 +375,34 @@ expect = "accept"
 
 ```ref file=src/root.ref
 \module DirectUseFlattensStructureArguments {
-  \structure Point[Carrier: \Set] := { value: Carrier };
-  \module T(A: \Set, point: Point[A]) {
-    \macro value() := point.value;
+  \module Points {
+    \structure Point[Carrier: \Set] := { value: Carrier };
+  }
+  \module Templates {
+    \import { @Points[] \as P };
+    \module T(A: \Set, point: @P.Point[A]) {
+      \macro value() := point.value;
+    }
   }
   \module M(A: \Set, a: A) {
+    \import {
+      @Points[] \as P,
+      @Templates[].T[A := A, point := @P.Point[A] { value := a }] \as T,
+    };
+    \use { @T.value };
     \definition law: a = a := \refl(value!{});
-    \use \root.DirectUseFlattensStructureArguments[].T[A := A, point := Point[A] { value := a }].value;
-}}
+  }
+}
 ```
 
-## Math in use arguments can use independent local templates
+## Import arguments cannot use later math templates
 
-A math template in a use argument can expand from an independent local definition.
+A math expression in an import argument cannot use a macro declared in the module body.
 
 ```toml case
 id = "math-in-use-arguments-can-use-independent-local-templates"
 scope = "package"
-expect = "accept"
+expect = "reject"
 ```
 
 ```ref file=src/root.ref
@@ -395,15 +410,40 @@ expect = "accept"
   \macro value() := a;
 }
 \module M(A: \Set, a: A) {
+  \import { @T[A := A, a := \(a + a\)] \as Selected };
+  \use { @Selected.value };
   \definition law: a = a := \refl(value!{});
-  \use \root.T[A := A, a := \(a + a\)].value;
   \math-macro plus($x, \+, $y) := $x;
 }
 ```
 
-## Math use arguments report their own instantiation cycle
+## Import arguments can use inherited math templates
 
-The math macro being used is itself needed to compute its use arguments, so the cyclic dependency is rejected.
+A child uses its parent's earlier math macro to compute a module argument. The selected module's macro captures the computed value.
+
+```toml case
+id = "import-argument-uses-inherited-math-template"
+scope = "package"
+expect = "accept"
+```
+
+```ref file=src/root.ref
+\module Template(A: \Set, a: A) {
+  \macro value() := a;
+}
+\module Parent(A: \Set, a, b: A) {
+  \math-macro first($x, \+, $y) := $x;
+  \module Child {
+    \import { @Template[A := A, a := \(a + b\)] \as Selected };
+    \use { @Selected.value };
+    \definition chosen: value!{} = a := \refl(a);
+  }
+}
+```
+
+## An import argument cannot use the macro it would provide
+
+The selected macro becomes available after its module arguments have been checked.
 
 ```toml case
 id = "math-use-arguments-report-their-own-instantiation-cycle"
@@ -416,6 +456,7 @@ expect = "reject"
   \math-macro plus($x, \+, $y) := a;
 }
 \module M(A: \Set, a: A) {
-  \use \root.T[A := A, a := \(a + a\)].plus;
+  \import { @T[A := A, a := \(a + a\)] \as Selected };
+  \use { @Selected.plus };
 }
 ```

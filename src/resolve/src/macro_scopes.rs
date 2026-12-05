@@ -271,75 +271,6 @@ impl Resolver {
             .collect()
     }
 
-    pub(super) fn ensure_macro_bindings(
-        &mut self,
-        mut module: ModuleId,
-        name: Option<&Identifier>,
-    ) -> Result<(), Diagnostic> {
-        loop {
-            let indexes = self
-                .work
-                .get(&module)
-                .map(|work| {
-                    work.items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, item)| match item {
-                            ModuleItem::UseMacro {
-                                name: introduced, ..
-                            } if name.is_none_or(|name| name.as_str() == introduced.as_str()) => {
-                                Some(i)
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            for index in indexes {
-                // Math expressions can use an already collected local definition
-                // while a use argument is being expanded.
-                if name.is_none() && self.work[&module].states[index] == 1 {
-                    continue;
-                }
-                let saved = self.scopes[module.0 as usize].clone();
-                self.resolve_macro_item(module, index, 0..index)?;
-                let scope = &mut self.scopes[module.0 as usize];
-                scope.names = saved.names;
-                scope.imports = saved.imports;
-                scope.import_ids = saved.import_ids;
-            }
-            // A local name hides every parent binding with the same spelling.
-            if let Some(name) = name
-                && self.scopes[module.0 as usize]
-                    .macros
-                    .iter()
-                    .chain(&self.scopes[module.0 as usize].used)
-                    .any(|d| d.name.as_str() == name.as_str())
-            {
-                break;
-            }
-            let Some(parent) = self.scopes[module.0 as usize].parent else {
-                break;
-            };
-            module = parent;
-        }
-        Ok(())
-    }
-
-    pub(super) fn active_macro_use(&self, mut module: ModuleId) -> Option<(ModuleId, usize)> {
-        loop {
-            if let Some(work) = self.work.get(&module)
-                && let Some(index) = work.items.iter().enumerate().find_map(|(index, item)| {
-                    (work.states[index] == 1 && matches!(item, ModuleItem::UseMacro { .. }))
-                        .then_some(index)
-                })
-            {
-                return Some((module, index));
-            }
-            module = self.scopes[module.0 as usize].parent?;
-        }
-    }
-
     pub(super) fn prepare_macro_definition(
         &mut self,
         _: ModuleId,
@@ -373,35 +304,8 @@ impl Resolver {
         }
         Ok(())
     }
-
-    pub(super) fn macro_distance(&self, mut module: ModuleId, definition: &MacroBinding) -> usize {
-        let mut distance = 0;
-        loop {
-            if self.scopes[module.0 as usize]
-                .macros
-                .iter()
-                .chain(&self.scopes[module.0 as usize].used)
-                .any(|d| d.name == definition.name)
-            {
-                return distance;
-            }
-            let Some(parent) = self.scopes[module.0 as usize].parent else {
-                return usize::MAX;
-            };
-            module = parent;
-            distance += 1;
-        }
-    }
 }
 
-pub(super) fn work_macro_names(work: &MacroWork) -> impl Iterator<Item = String> + '_ {
-    work.items.iter().filter_map(|item| match item {
-        ModuleItem::UseMacro { name, .. }
-        | ModuleItem::UserMacro { name, .. }
-        | ModuleItem::MathMacro { name, .. } => Some(name.0.clone()),
-        _ => None,
-    })
-}
 impl Resolver {
     pub(super) fn record_macro_template_references(&mut self, module: ModuleId) {
         let current = self.current;
@@ -416,10 +320,9 @@ impl Resolver {
                     scope: Some(scope),
                     ..
                 } = node
-                    && let Some(target) = self
-                        .visible(*scope)
-                        .into_iter()
-                        .find(|d| d.kind == MacroKind::Named && d.name.as_str() == name.as_str())
+                    && let Some((_, target)) = self.visible(*scope).into_iter().find(|(_, d)| {
+                        d.kind == MacroKind::Named && d.name.as_str() == name.as_str()
+                    })
                 {
                     self.record_macro_reference(target, Some(name));
                 }
@@ -547,7 +450,9 @@ fn term_dependencies(item: &ModuleItem) -> HashSet<String> {
         ModuleItem::UserMacro { after, .. } | ModuleItem::MathMacro { after, .. } => {
             expression(after, &[], &mut names);
         }
-        ModuleItem::UseMacro { path, .. } => selection(path, &mut names),
+        ModuleItem::UseMacro { import_name, .. } => {
+            names.insert(import_name.0.clone());
+        }
         ModuleItem::Import { path, checks, .. } => {
             selection(path, &mut names);
             for (value, ty) in checks {

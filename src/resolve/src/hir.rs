@@ -148,6 +148,7 @@ pub enum ModuleItem {
         module: Box<Module>,
     },
     Import {
+        unavailable_package: Option<Identifier>,
         path: ModuleInstantiatePath,
         import_name: Identifier,
         checks: Vec<(SExp, SExp)>,
@@ -163,7 +164,7 @@ pub enum ModuleItem {
         after: SExp,
     },
     UseMacro {
-        path: ModuleInstantiatePath,
+        import_name: Identifier,
         macro_name: Identifier,
         name: Identifier,
     },
@@ -509,7 +510,7 @@ impl std::fmt::Display for LocalAccess {
             Self::Resolved { display, .. } => formatter.write_str(display),
             Self::Current { access, .. } => formatter.write_str(access.as_str()),
             Self::Named { access, child, .. } => {
-                write!(formatter, "{}.{}", access.as_str(), child.as_str())
+                write!(formatter, "@{}.{}", access.as_str(), child.as_str())
             }
         }
     }

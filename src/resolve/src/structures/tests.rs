@@ -4,12 +4,15 @@ use super::*;
 fn namespace_arguments_specialize_their_nested_namespace_references() {
     let modules = syntax::parse::str_parse_modules(
         r"
-        \module Source(I: \Set, data: I -> I) {
+        \module Chart(I: \Set, data: I -> I) {
             \definition chart[i: I]: I := data i;
-            \module Use(frame: I -> I) {
-                \definition value: I -> I := frame;
-            }
-            \import .Use[frame := \fun (i: I) => chart i] \as Build;
+        }
+        \module Use(I: \Set, frame: I -> I) {
+            \definition value: I -> I := frame;
+        }
+        \module Source(I: \Set, data: I -> I) {
+            \import { @Chart[I := I, data := data] \as C,
+                @Use[I := I, frame := \fun (i: I) => @C.chart i] \as Build };
         }
         \module Consumer(A: \Set, f: A -> A) {}
         ",
@@ -68,7 +71,7 @@ fn namespace_arguments_specialize_their_nested_namespace_references() {
             panic!("expected an explicit source namespace");
         };
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0.as_str(), "Source");
+        assert_eq!(calls[0].0.as_str(), "Chart");
         for (label, caller) in [("I", "A"), ("data", "f")] {
             let (_, argument) = calls[0].1.iter().find(|(name, _)| name.0 == label).unwrap();
             let SExp::AccessPath {

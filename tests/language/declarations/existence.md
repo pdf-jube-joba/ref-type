@@ -56,42 +56,49 @@ expect = "accept"
 
 }
 \module Source(A: \VType) {
-  \import \root.BundleSignatures[] \as Signatures;
-  \module Implementation {
-    \definition helper: A ~> \F(A) := \cfun(x: A) => \return x;
-  }
-  \import .Implementation[] \as Impl;
-  \definition identity: Signatures.Correspondence := Signatures.Correspondence {
-    T := \U(A ~> \F(A)), program := \thunk(Impl.helper),
-    specification := \fun(x: A^) => x, coherence := \refl(Impl.helper^),
+  \import { @BundleSignatures[] \as Signatures };
+  \definition helper: A ~> \F(A) := \cfun(x: A) => \return x;
+  \definition identity: @Signatures.Correspondence := @Signatures.Correspondence {
+    T := \U(A ~> \F(A)), program := \thunk(helper),
+    specification := \fun(x: A^) => x, coherence := \refl(helper^),
   };
-  \definition thunked: Signatures.Correspondence := identity;
+  \definition thunked: @Signatures.Correspondence := identity;
+}
+\module ConsumerTypes {
+  \inductive Unit: \VType := | unit: Unit;
 }
 \module Consumer {
-  \import \root.BundleSignatures[] \as Signatures;
-  \inductive Unit: \VType := | unit: Unit;
-  \import \root.Source[A := Unit] \as S;
-  \definition copy: S.identity.T := S.identity.program;
-  \definition thunked: S.thunked.T := S.thunked.program;
-  \definition reflected: S.identity.T^ := S.identity.specification;
-  \macro reflectedType() := S.identity.T^;
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @BundleSignatures[] \as Signatures,
+    @Source[A := @Inputs.Unit] \as S,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
+  \definition copy: @S.identity.T := @S.identity.program;
+  \definition thunked: @S.thunked.T := @S.thunked.program;
+  \definition reflected: @S.identity.T^ := @S.identity.specification;
+  \macro reflectedType() := @S.identity.T^;
   \definition fromMacro: reflectedType!{} := reflected;
-  \check S.identity.coherence: copy^ = reflected;
+  \check @S.identity.coherence: copy^ = reflected;
   \definition result: \F(Unit) := (\force copy) Unit::unit;
-  \definition reflectedResult: result^ = Unit^::unit := \refl(Unit^::unit);
+  \definition reflectedResult: result^ = @Inputs.Unit^::unit := \refl(@Inputs.Unit^::unit);
   \module FirstImplementation {
-    \import \root.Source[A := Unit] \as Nested;
-    \definition value: Signatures.Correspondence := Nested.identity;
+    \import { @Source[A := @Inputs.Unit] \as Nested };
+    \definition value: @Signatures.Correspondence := @Nested.identity;
   }
   \module SecondImplementation {
-    \import \root.Source[A := Unit] \as Nested;
-    \definition value: Signatures.Correspondence := Nested.identity;
+    \import { @Source[A := @Inputs.Unit] \as Nested };
+    \definition value: @Signatures.Correspondence := @Nested.identity;
   }
-  \import .FirstImplementation[] \as First;
-  \import .SecondImplementation[] \as Second;
-  \definition first: Signatures.Correspondence := First.value;
-  \definition second: Signatures.Correspondence := Second.value;
-  \check first.coherence: first.program^ = second.specification;
+  \module Compared {
+    \import {
+      @FirstImplementation[] \as First,
+      @SecondImplementation[] \as Second,
+    };
+    \definition first: @Signatures.Correspondence := @First.value;
+    \definition second: @Signatures.Correspondence := @Second.value;
+    \check first.coherence: first.program^ = second.specification;
+  }
 }
 ```
 

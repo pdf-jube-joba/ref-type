@@ -1,7 +1,6 @@
 //! Resolution dependencies, including scopes, imports and macro environments.
 use crate::cache::{Fingerprint, fingerprint};
 use ::syntax::syntax::{Module, ModuleBody, ModuleInstantiatePath, ModuleItem};
-use ::syntax::visit::ModulePaths;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Unit<'a> {
@@ -72,9 +71,6 @@ impl<'a> ModuleGraph<'a> {
                 (!module.parameters.is_empty()).then_some(module.span),
             ))
             .expect("surface syntax serializes");
-            module.parameters.inspect_module_paths(&mut |import| {
-                graph.include_module_path(import, &path, &visible, &mut dependencies);
-            });
             if let ModuleBody::Inline(items) = &module.body {
                 for (item_index, item) in items.iter().enumerate() {
                     if let ModuleItem::ChildModule { module } = item {
@@ -118,51 +114,62 @@ impl<'a> ModuleGraph<'a> {
         visible: &mut BTreeMap<String, Vec<String>>,
         dependencies: &mut BTreeSet<usize>,
     ) {
-        item.inspect_module_paths(&mut |import| {
-            self.include_module_path(import, path, visible, dependencies);
-        });
-        if let ModuleItem::Import {
-            path: import,
-            import_name,
-        } = item
-            && let Some(target) = Self::module_target(import, path, visible)
-        {
-            visible.insert(import_name.0.clone(), target);
-        }
-    }
-
-    fn include_module_path(
-        &self,
-        import: &ModuleInstantiatePath,
-        path: &[String],
-        visible: &BTreeMap<String, Vec<String>>,
-        dependencies: &mut BTreeSet<usize>,
-    ) {
-        if let Some(target) = Self::module_target(import, path, visible) {
-            self.include_path(&target, dependencies);
-        } else {
-            // A failed or inherited alias lookup is itself a dependency.
-            dependencies.extend(0..self.units.len());
+        match item {
+            ModuleItem::Import {
+                path: selection,
+                import_name,
+            } => {
+                if let Some(target) = self.module_target(selection, path, visible) {
+                    self.include_path(&target, dependencies);
+                    visible.insert(import_name.0.clone(), target);
+                }
+            }
+            ModuleItem::UseMacro { import_name, .. } => {
+                if let Some(target) = visible.get(import_name.as_str()) {
+                    self.include_path(target, dependencies);
+                }
+            }
+            _ => {}
         }
     }
 
     fn module_target(
+        &self,
         import: &ModuleInstantiatePath,
         path: &[String],
         visible: &BTreeMap<String, Vec<String>>,
     ) -> Option<Vec<String>> {
         match import {
-            ModuleInstantiatePath::FromRoot { calls } => {
-                Some(calls.iter().map(|(name, _)| name.0.clone()).collect())
+            ModuleInstantiatePath::Package {
+                declared: true,
+                package,
+                calls,
+            } => Some(
+                std::iter::once(package.0.clone())
+                    .chain(calls.iter().map(|(name, _)| name.0.clone()))
+                    .collect(),
+            ),
+            ModuleInstantiatePath::Package {
+                declared: false, ..
+            } => None,
+            ModuleInstantiatePath::Visible { calls, .. } => {
+                let first = &calls.first()?.0;
+                let mut child = path;
+                while !child.is_empty() {
+                    let parent = &child[..child.len() - 1];
+                    let mut target = parent.to_vec();
+                    target.push(first.0.clone());
+                    if let Some(sibling) = self.indices.get(&target)
+                        && sibling < self.indices.get(child)?
+                    {
+                        target.extend(calls.iter().skip(1).map(|(name, _)| name.0.clone()));
+                        return Some(target);
+                    }
+                    child = parent;
+                }
+                None
             }
-            ModuleInstantiatePath::FromCurrent { back_parent, calls } => {
-                path.len().checked_sub(*back_parent).map(|length| {
-                    let mut target = path[..length].to_vec();
-                    target.extend(calls.iter().map(|(name, _)| name.0.clone()));
-                    target
-                })
-            }
-            ModuleInstantiatePath::FromImport { import_name, calls } => {
+            ModuleInstantiatePath::Alias { import_name, calls } => {
                 visible.get(import_name.as_str()).map(|base| {
                     let mut target = base.clone();
                     target.extend(calls.iter().map(|(name, _)| name.0.clone()));

@@ -19,8 +19,13 @@ expect = "accept"
   }
   \inductive Unit: \Set := | unit: Unit;
   \definition C: Carrier := Carrier { A := Unit };
-  \import \root.ContextualArgument[].Pass[A := C.A, f := identity C] \as P;
-  \definition value: Unit -> Unit := P.value;
+}
+\module Client {
+  \import {
+    @ContextualArgument[] \as Inputs,
+    @Inputs.Pass[A := @Inputs.C.A, f := @Inputs.identity @Inputs.C] \as P,
+  };
+  \definition value: @Inputs.Unit -> @Inputs.Unit := @P.value;
 }
 ```
 
@@ -44,8 +49,13 @@ expect = "accept"
   \inductive Unit: \Set := | unit: Unit;
   \definition C: Carrier := Carrier { A := Unit };
   \definition bound: C.A -> C.A := identity C;
-  \import \root.BoundArgument[].Pass[A := C.A, f := bound] \as P;
-  \definition value: Unit -> Unit := P.value;
+}
+\module Client {
+  \import {
+    @BoundArgument[] \as Inputs,
+    @Inputs.Pass[A := @Inputs.C.A, f := @Inputs.bound] \as P,
+  };
+  \definition value: @Inputs.Unit -> @Inputs.Unit := @P.value;
 }
 ```
 
@@ -169,7 +179,12 @@ expect = "reject"
   \inductive Other: \Set := | other: Other;
   \definition C: Carrier := Carrier { A := Unit };
   \module Pass(f: Other -> Other) {}
-  \import \root.ImportedFrontDefinitionsStillCheck[].Pass[f := identity C] \as P;
+}
+\module Client {
+  \import {
+    @ImportedFrontDefinitionsStillCheck[] \as Inputs,
+    @Inputs.Pass[f := @Inputs.identity @Inputs.C] \as P,
+  };
 }
 ```
 
@@ -233,7 +248,12 @@ expect = "reject"
 \module ModuleArgumentHole {
   \inductive Unit: \Set := | unit: Unit;
   \module Pass(f: Unit -> Unit) {}
-  \import \root.ModuleArgumentHole[].Pass[f := _] \as P;
+}
+\module Client {
+  \import {
+    @ModuleArgumentHole[] \as Inputs,
+    @Inputs.Pass[f := _] \as P,
+  };
 }
 ```
 
@@ -251,7 +271,12 @@ expect = "reject"
 \module ModuleArgumentLambdaHole {
   \inductive Unit: \Set := | unit: Unit;
   \module Pass(f: Unit -> Unit) {}
-  \import \root.ModuleArgumentLambdaHole[].Pass[f := \fun (x: _) => x] \as P;
+}
+\module Client {
+  \import {
+    @ModuleArgumentLambdaHole[] \as Inputs,
+    @Inputs.Pass[f := \fun (x: _) => x] \as P,
+  };
 }
 ```
 

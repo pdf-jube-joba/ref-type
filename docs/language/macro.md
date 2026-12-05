@@ -1,36 +1,36 @@
 # Macros
 
-Visible macros from the current module and its parents can be used directly; introduce macros from other modules with `\use`.
-Definitions and use declarations apply throughout the module body and its child modules. A child binding shadows a parent binding with the same name.
-Duplicate introduced names within a module are errors, whether introduced by definitions or use declarations.
+Use the opening `\use` block to select macros from module instances bound by earlier imports. Give a selection a new name with `\as`. Different instances of one macro may have different captures.
 
 ```text
-\math-macro add($left, \+, $right) := operation $left $right;
-\macro tagged($term, "keep") := $term;
-\use ImportAlias.macroName;
-\use ImportAlias.Child[A := A].macroName \as child_macro;
-\use \root.Templates[A := A, refl := leftRefl].reflexive \as refl_left;
-\use \root.Templates[A := A, refl := rightRefl].reflexive \as refl_right;
-
-\(x + y \)
-tagged!{value "keep"}
-```
-
-`\use` supports selection through import aliases and direct module instantiation.
-Instances of the same definition with different arguments can coexist under different introduced names.
-
-```text
-\module Example(A: \Set, a, b: A) {
-  \definition before: a = a := \refl(value!{});
+\module Templates(A: \Set, a: A) {
   \macro value() := a;
+}
+\module Example(A: \Set, a, b: A) {
+  \import { @Templates[A := A, a := a] \as left, @Templates[A := A, a := b] \as right };
+  \use { @left.value \as first, @right.value \as second };
+  \macro before() := first!{};
   \module Child {
-    \definition law: b = b := \refl(value!{});
-    \macro value() := b;
+    \definition law: a = a := \refl(before!{});
   }
+  \macro after() := second!{};
 }
 ```
 
+The child inherits `before`, `first` and `second` at its declaration. A later parent declaration such as `after` is outside that scope. Local definitions and uses must introduce distinct names within a module. A child can shadow an inherited macro. The use block selects an existing alias's macro and cannot instantiate modules. The opening blocks cannot call a macro from their own later body.
+
 ## Patterns and calls
+
+A math macro matches symbols within `\( ... \)`. A named macro starts with its name and `!{`.
+
+```text
+\module Operations(A: \Set, op: A -> A -> A) {
+  \math-macro add($left, \+, $right) := op $left $right;
+  \macro tagged($term, "keep") := $term;
+  \definition combine[x, y: A]: A := \(x + y \);
+  \definition keep[x: A]: A := tagged!{x "keep"};
+}
+```
 
 Separate pattern elements with commas in definitions; separate call elements with whitespace or token boundaries.
 The macro name and `!` must be adjacent.
@@ -44,7 +44,7 @@ The macro name and `!` must be adjacent.
 | `"tag"` | A fixed quoted token |
 | `(pattern, ...)` | A nested sequence |
 
-The reserved symbols `->`, `~>`, `<-`, `=>`, `:=`, `|`, `:`, `;`, `.`, `,`, `=`, `!`, `::`, and `^` cannot be fixed macro tokens.
+The reserved symbols `->`, `~>`, `<-`, `=>`, `:=`, `|`, `:`, `;`, `.`, `,`, `=`, `!`, `::`, `^`, and `@` cannot be fixed macro tokens.
 Math macro captures must use `$name`, and each math macro pattern must contain at least one fixed symbol or quoted token.
 Capture names must be unique across the entire pattern, including nested sequences.
 Use `{ f x }` to pass an ordinary compound expression as one argument, and `( ... )` for a nested macro sequence.
@@ -77,9 +77,9 @@ Branch captures are scoped to that branch. Free names in every branch are valida
 > [!warning]
 > Parenthesized sequences are not flattened automatically.
 
-Macros referenced in a template bind to the completed definition-site scope, supporting forward references and mutual recursion.
+Within one module body, local macro templates can refer to one another, including forward and mutually recursive references. Each template retains the names at its definition site when called from a child or imported instance.
 Introducing a macro under an alias preserves the original instantiation for internal references and self-references.
-Ordinary term names resolve in the term environment at the definition site; module arguments in a use declaration resolve in the term environment at that declaration.
-Module headers and parameter types use the parent's macro scope.
+Ordinary term names resolve at the template's declaration. A template can select a bound export with `@alias.item`.
+Module headers and parameter types use the parent's macro scope at the child declaration.
 Cyclic instantiation dependencies report the dependency path and declaration locations.
 The expansion depth limit is 128.

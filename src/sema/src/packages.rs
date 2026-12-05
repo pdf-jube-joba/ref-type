@@ -614,7 +614,7 @@ impl Database {
         progress: &mut crate::progress::Reporter,
     ) -> Arc<SemanticResult> {
         let schema = hash(&(
-            b"checked-closure-v2",
+            b"ordered-checked-closure-v3",
             env!("REF_SEMA_REVISION"),
             &options.configuration,
         ));

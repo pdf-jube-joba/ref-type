@@ -38,17 +38,17 @@ impl Fixture {
             &[],
             r"\module Core { \inductive Unit: \Set := | unit: Unit; }",
         );
-        self.package("left", &["base"], r"\module Core { \import base.Core[] \as B; \definition value: B.Unit := B.Unit::unit; }");
+        self.package("left", &["base"], r"\module Core { \import { base.Core[] \as B }; \definition value: @B.Unit := @B.Unit::unit; }");
         self.package(
             "right",
             &["base"],
-            r"\module Core { \import base.Core[] \as B; \definition id[x: B.Unit]: B.Unit := x; }",
+            r"\module Core { \import { base.Core[] \as B }; \definition id[x: @B.Unit]: @B.Unit := x; }",
         );
         self.package("app", &["left", "right"], APP)
     }
 }
 const APP: &str =
-    r"\module Main { \import left.Core[] \as L; \import right.Core[] \as R; \infer R.id L.value; }";
+    r"\module Main { \import { left.Core[] \as L, right.Core[] \as R }; \infer @R.id @L.value; }";
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -73,7 +73,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
     result
 }
 fn records(directory: &Path) -> BTreeMap<String, StoreManifest> {
-    let directory = directory.join("typed-units-v2");
+    let directory = directory.join("typed-units-v3");
     let store = ArtifactStore::new(&directory);
     let mut records: BTreeMap<String, StoreManifest> = BTreeMap::new();
     for path in files(&directory.join("artifacts")) {
@@ -155,7 +155,7 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     drop(seed);
     let packages = records(&cache);
     assert_eq!(packages.len(), 4);
-    let store = ArtifactStore::new(cache.join("typed-units-v2"));
+    let store = ArtifactStore::new(cache.join("typed-units-v3"));
     for mut manifest in packages.into_values() {
         manifest.environment = None;
         manifest.resolver = None;
@@ -168,7 +168,7 @@ fn manifest_without_typed_objects_cannot_skip_checking() {
     assert!(warm.cache_store_stats().environment_read_bytes > 0);
     assert_eq!(warm.stats().package_writes, 4);
     drop(warm);
-    for object in files(&cache.join("typed-units-v2/objects")) {
+    for object in files(&cache.join("typed-units-v3/objects")) {
         fs::remove_file(object).unwrap();
     }
     let mut missing = Database::with_cache(&cache);
@@ -240,7 +240,7 @@ fn distinct_package_instances_keep_distinct_nominal_types_after_import() {
                 .is_success()
         );
     }
-    let app=fixture.package("app",&["first","second"],r"\module Main { \import first.Core[] \as A; \import second.Core[] \as B; \definition bad: B.Unit := A.Unit::unit; }");
+    let app=fixture.package("app",&["first","second"],r"\module Main { \import { first.Core[] \as A, second.Core[] \as B }; \definition bad: @B.Unit := @A.Unit::unit; }");
     let snapshot = SourceSnapshot::read(app).unwrap();
     let expected = independent_result(&snapshot);
     assert!(!expected.is_success());
@@ -276,7 +276,7 @@ fn independently_built_processes_publish_identical_results() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let objects = files(&cache.join("typed-units-v2/objects"))
+        let objects = files(&cache.join("typed-units-v3/objects"))
             .into_iter()
             .filter_map(|path| {
                 let bytes = fs::read(&path).unwrap();

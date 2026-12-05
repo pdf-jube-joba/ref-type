@@ -19,6 +19,15 @@ pub(super) fn declaration_profile_label(item: &ModuleItem) -> String {
     }
 }
 
+fn dependent_stage_end(calls: &[ModuleCall]) -> usize {
+    calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, arguments))| !arguments.is_empty())
+        .nth(1)
+        .map_or(calls.len(), |(position, _)| position)
+}
+
 impl GlobalEnvironment {
     pub(super) fn instantiate_module_expression(
         &mut self,
@@ -26,7 +35,6 @@ impl GlobalEnvironment {
         local_scope: &mut LocalScope,
         program_scope: &mut program_term_elaborator::ProgramScope,
     ) -> Result<ModuleId, ElaborationError> {
-        let mut ctx = local_scope.context().clone();
         let source_override =
             if let ModuleInstantiatePath::FromModule { module, .. } = path {
                 Some(self.module_manager.hir_module(*module).ok_or(
@@ -75,7 +83,31 @@ impl GlobalEnvironment {
             } else {
                 self.crate_env.root_module()
             };
-        let initial_source = source;
+        let mut base = base;
+        let mut remaining = calls.as_slice();
+        loop {
+            let (stage, suffix) = remaining.split_at(dependent_stage_end(remaining));
+            let binding =
+                self.elaborate_import_stage(source, base, stage, local_scope, program_scope)?;
+            if suffix.is_empty() {
+                return Ok(binding);
+            }
+            source = self.crate_env.binding(binding).source;
+            base = Some(binding);
+            remaining = suffix;
+        }
+    }
+
+    fn elaborate_import_stage(
+        &mut self,
+        initial_source: ModuleId,
+        base: Option<ModuleId>,
+        calls: &[ModuleCall],
+        local_scope: &mut LocalScope,
+        program_scope: &mut program_term_elaborator::ProgramScope,
+    ) -> Result<ModuleId, ElaborationError> {
+        let mut ctx = local_scope.context().clone();
+        let mut source = initial_source;
         let mut program_substitutions = base
             .map(|base| self.crate_env.binding(base).arguments.to_vec())
             .unwrap_or_default();
@@ -116,22 +148,24 @@ impl GlobalEnvironment {
                     ModuleParameterKind::ProgramValue { ty } => {
                         let syntax: ValueTermExp = expression.clone().try_into()?;
                         let value = program_scope.elaborate_value(&syntax, self)?;
-                        let mut expected = crate::raw::remapping::subst_value_type_module_params(
+                        let ty = if let Some(base) = base {
+                            let remapping = self
+                                .crate_env
+                                .remapping(self.crate_env.binding(base).remapping);
+                            crate::raw::remapping::remap_value_type_global_ids(
+                                self.crate_env.arena(),
+                                ty,
+                                &remapping.definitions(&self.crate_env),
+                                &remapping.datatypes(&self.crate_env),
+                            )
+                        } else {
+                            ty
+                        };
+                        let expected = crate::raw::remapping::subst_value_type_module_params(
                             self.crate_env.arena(),
                             ty,
                             &program_substitutions,
                         );
-                        if let Some(base) = base {
-                            let remapping = self
-                                .crate_env
-                                .remapping(self.crate_env.binding(base).remapping);
-                            expected = crate::raw::remapping::remap_value_type_global_ids(
-                                self.crate_env.arena(),
-                                expected,
-                                &remapping.definition_ids,
-                                &remapping.program_inductive_ids,
-                            );
-                        }
                         let (value, _) =
                             program_scope.check_value_term_with_metas(self, value, expected)?;
                         ModuleArgument::ProgramValue(value)
@@ -194,7 +228,7 @@ impl GlobalEnvironment {
 
         let access_result = self
             .module_manager
-            .bind_namespace_in_context(
+            .bind_namespace_stage(
                 &mut self.crate_env,
                 &mut ctx,
                 &program_context,
@@ -304,9 +338,9 @@ impl GlobalEnvironment {
                             expected = remap_all_global_ids(
                                 self.crate_env.arena(),
                                 expected,
-                                &remapping.definition_ids,
-                                &remapping.inductive_ids,
-                                &remapping.program_inductive_ids,
+                                &remapping.definitions(&self.crate_env),
+                                &remapping.inductives(&self.crate_env),
+                                &remapping.datatypes(&self.crate_env),
                             );
                         }
                         let expected = crate::raw::remapping::subst_exp_module_params(
@@ -954,6 +988,7 @@ impl GlobalEnvironment {
                 path,
                 import_name,
                 checks,
+                ..
             } => {
                 let mut scope = program_term_elaborator::ProgramScope::new();
                 for (value, ty) in checks {

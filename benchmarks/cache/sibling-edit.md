@@ -24,7 +24,7 @@ fresh caches. Verified coverage must include both siblings.
 
 Compare `checker.checked_modules` between cold, warm, and edit, not just
 `checker.storage.result_hits`: a hit can coexist with a module being checked.
-With CLI v0.1.2, the cold runs check five modules and the unchanged runs check
+With the earlier fixture spelling and CLI v0.1.2, the cold runs check five modules and the unchanged runs check
 none. Both edits check `app`, `app.Left`, and `app.Right` but do not check
 `dep` or `dep.Core` again. This is a baseline observation, not a required
 number of rechecks. The fixture is deliberately small, so the list of checked

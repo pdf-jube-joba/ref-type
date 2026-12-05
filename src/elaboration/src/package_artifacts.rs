@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type ArtifactOwner = [u8; 32];
 
+const ARTIFACT_VERSION: u32 = 7;
+
 /// Source allocation ordinals have exact compact identities; structural values
 /// retain full SHA-256 labels. The variant separates the two identity domains.
 #[derive(
@@ -228,7 +230,7 @@ impl PackageArtifact {
         }
         let (header, _): (ArtifactHeader, _) =
             postcard::take_from_bytes(&self.resolver).map_err(error)?;
-        if header.version != 6 {
+        if header.version != ARTIFACT_VERSION {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         Ok(header)
@@ -542,7 +544,7 @@ impl PackageChecker {
         let decoding = crate::profiling::Phase::start("artifact.decode");
         let mut resolver: ResolverObject =
             postcard::from_bytes(&package.resolver).map_err(error)?;
-        if resolver.version != 6 {
+        if resolver.version != ARTIFACT_VERSION {
             return Err(Error("unsupported resolver artifact version".into()));
         }
         if Sha256::digest(&package.environment)[..] != resolver.environment_digest {
@@ -961,7 +963,7 @@ impl State<'_> {
         drop(workspace);
         let resolver_bytes = artifact::canonical::to_vec_detailed(
             &ResolverObject {
-                version: 6,
+                version: ARTIFACT_VERSION,
                 join_only,
                 environment_digest: Sha256::digest(&environment).into(),
                 supplies_catalog: retain_catalog,
@@ -1071,17 +1073,15 @@ mod tests {
         \definition proof[P: \Prop][p: P]: P := p;
     }";
     const B: &str = r"\module B {
-        \import \root.A[] \as A;
-        \import \root.A[].Box[T := A.Nat] \as Box;
-        \definition b: A.Nat := A.identity A.Nat::zero;
-        \definition boxed: A.Nat := Box.apply b;
+        \import { @A[] \as A, @A.Box[T := @A.Nat] \as Box };
+        \definition b: @A.Nat := @A.identity @A.Nat::zero;
+        \definition boxed: @A.Nat := @Box.apply b;
     }";
     const C: &str = r"\module C {
-        \import \root.A[] \as A;
-        \import \root.A[].Box[T := A.Nat] \as Box;
-        \use A.identity \as identity;
-        \definition c: A.Nat := identity!{A.Nat::zero};
-        \definition boxed: A.Nat := Box.apply c;
+        \import { @A[] \as A, @A.Box[T := @A.Nat] \as Box };
+        \use { @A.identity \as identity };
+        \definition c: @A.Nat := identity!{@A.Nat::zero};
+        \definition boxed: @A.Nat := @Box.apply c;
     }";
     fn append(checker: &mut PackageChecker, source: &str) {
         let module = syntax::parse::str_parse_modules(source).unwrap().remove(0);
@@ -1279,11 +1279,9 @@ mod tests {
         append(
             &mut target,
             r"\module D {
-            \import \root.A[] \as A;
-            \import \root.B[] \as B;
-            \import \root.C[] \as C;
-            \definition left: A.Nat := B.b;
-            \definition right: A.Nat := C.c;
+            \import { @A[] \as A, @B[] \as B, @C[] \as C };
+            \definition left: @A.Nat := @B.b;
+            \definition right: @A.Nat := @C.c;
         }",
         );
         assert_eq!(target.resolution.project().modules.len(), 4);
@@ -1312,8 +1310,8 @@ mod tests {
             &mut origin,
             &mut catalog,
             r"\module B {
-                \import \root.A[] \as A;
-                \module With(T: \Set, x: A.Alias[T]) {}
+                \import { @A[] \as A };
+                \module With(T: \Set, x: @A.Alias[T]) {}
             }",
             2,
         );
@@ -1338,8 +1336,10 @@ mod tests {
         append(
             &mut target,
             r"\module C {
-                \inductive Nat: \Set := | zero: Nat;
-                \import \root.B[].With[T := Nat, x := Nat::zero] \as Value;
+                \module Types { \inductive Nat: \Set := | zero: Nat; }
+                \module Consumer {
+                    \import { @Types[] \as T, @B[].With[T := @T.Nat, x := @T.Nat::zero] \as Value };
+                }
             }",
         );
     }
@@ -1375,8 +1375,8 @@ mod tests {
     #[test]
     fn package_checkpoint_resumes_after_dependency_relocation() {
         let source = r"\module Pending {
-            \module First { \import \root.A[] \as A; \definition x: A.Nat := A.Nat::zero; }
-            \module Second { \import \root.A[] \as A; \definition y: A.Nat := A.Nat::zero; }
+            \module First { \import { @A[] \as A }; \definition x: @A.Nat := @A.Nat::zero; }
+            \module Second { \import { @A[] \as A }; \definition y: @A.Nat := @A.Nat::zero; }
         }";
         let module = syntax::parse::str_parse_modules(source).unwrap().remove(0);
         let mut original = PackageChecker::default();

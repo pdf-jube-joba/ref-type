@@ -17,6 +17,8 @@ enum Token<'a> {
     EscapedMacro(&'a str),
     #[regex(r"[a-zA-Z][a-zA-Z0-9_]*")]
     Ident(&'a str),
+    #[token("@")]
+    At,
     #[token("^")]
     Caret,
     #[regex(r"[0-9]+")]
@@ -29,7 +31,7 @@ enum Token<'a> {
     // Commas delimit patterns even when adjacent to a rest capture (`$x,..r`).
     // Other non-space symbol sequences are classified in lex_all.
     #[token("/\\")]
-    #[regex(r#"[^\s\\A-Za-z0-9?(){}$\[\]_\",^]+"#)]
+    #[regex(r#"[^\s\\A-Za-z0-9?(){}$\[\]_\",^@]+"#)]
     Macro(&'a str),
     // special symbol tokens (which have their own meaning in parsing)
     #[token("(")]
@@ -507,75 +509,104 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
-    fn parse_module_selection(&mut self) -> Result<ModuleInstantiatePath, ParseError> {
-        let rooted = if self.bump_if_token(Token::Period) {
-            Some(Some(0))
-        } else if self.bump_if_keyword("\\root") {
-            self.expect_token(Token::Period)?; // expect '.'
-            Some(None)
-        } else {
-            let mut count = 0;
-            while self.bump_if_keyword("\\parent") {
-                count += 1;
-                self.expect_token(Token::Period)?; // expect '.'
-            }
-            (count > 0).then_some(Some(count))
-        };
-
-        let mut calls = vec![];
-        let starts_from_import = rooted.is_none()
-            && matches!(
-                self.tokens.get(self.pos).map(|token| &token.kind),
-                Some(Token::Ident(_))
-            )
-            && matches!(
-                self.tokens.get(self.pos + 1).map(|token| &token.kind),
-                Some(Token::Period)
-            );
-        let imported_parent = if starts_from_import {
-            Some(self.expect_ident()?)
-        } else {
-            None
-        };
-
-        if imported_parent.is_none() && matches!(self.peek(), Some(Token::Ident(_))) {
-            calls.push(self.parse_module_access_path()?);
+    fn opening_error(&self, message: &'static str) -> ParseError {
+        let span = self.span_at(self.pos);
+        ParseError {
+            kind: ParseErrorKind::Opening(message),
+            start: span.start,
+            end: span.end,
+            source: None,
         }
-        while self.peek() == Some(&Token::Period)
-            && matches!(
-                self.tokens.get(self.pos + 1).map(|token| &token.kind),
-                Some(Token::Ident(_))
-            )
-            && matches!(
-                self.tokens.get(self.pos + 2).map(|token| &token.kind),
-                Some(Token::LBracket)
-            )
-        {
-            self.pos += 1;
-            calls.push(self.parse_module_access_path()?);
-        }
-
-        let path = if let Some(import_name) = imported_parent {
-            ModuleInstantiatePath::FromImport { import_name, calls }
-        } else {
-            match rooted.unwrap_or(Some(0)) {
-                Some(num) => ModuleInstantiatePath::FromCurrent {
-                    back_parent: num,
-                    calls,
-                },
-                None => ModuleInstantiatePath::FromRoot { calls },
-            }
-        };
-
-        Ok(path)
     }
 
-    fn parse_import(&mut self) -> Result<ModuleItem, ParseError> {
-        let path = self.parse_module_selection()?;
-        self.expect_keyword("\\as")?;
-        let import_name = self.expect_ident()?;
-        self.expect_token(Token::Semicolon)?;
-        Ok(ModuleItem::Import { path, import_name })
+    fn import_entry(
+        &mut self,
+        parent: Option<ModuleInstantiatePath>,
+        items: &mut Vec<ModuleItem>,
+        spans: &mut Vec<SourceSpan>,
+    ) -> Result<Option<Identifier>, ParseError> {
+        let start = self.span_at(self.pos).start;
+        let mut path = if let Some(parent) = parent {
+            parent
+        } else if self.bump_if_token(Token::At) {
+            if self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == Token::LBracket)
+            {
+                ModuleInstantiatePath::Visible { calls: Vec::new() }
+            } else {
+                let import_name = self.expect_ident()?;
+                self.expect_token(Token::Period)?;
+                ModuleInstantiatePath::Alias {
+                    import_name,
+                    calls: Vec::new(),
+                }
+            }
+        } else {
+            let package = self.expect_ident()?;
+            self.expect_token(Token::Period)?;
+            ModuleInstantiatePath::Package {
+                declared: false,
+                package,
+                calls: Vec::new(),
+            }
+        };
+        loop {
+            if self.bump_if_token(Token::LBrace) {
+                let mut final_alias = None;
+                let mut entries = 0;
+                while !self.bump_if_token(Token::RBrace) {
+                    final_alias = self.import_entry(Some(path.clone()), items, spans)?;
+                    entries += 1;
+                    if self.bump_if_token(Token::RBrace) {
+                        break;
+                    }
+                    self.expect_token(Token::Comma)?;
+                }
+                if entries == 0 {
+                    return Err(self.opening_error("empty import group"));
+                }
+                if entries > 1 {
+                    final_alias = None;
+                }
+                if !self.bump_if_token(Token::Period) {
+                    return Ok(final_alias);
+                }
+                let import_name = final_alias.ok_or_else(|| {
+                    self.opening_error("a continued import group must select one parent")
+                })?;
+                path = ModuleInstantiatePath::Alias {
+                    import_name,
+                    calls: Vec::new(),
+                };
+                continue;
+            }
+            let call = self.parse_module_access_path()?;
+            let name = call.0.clone();
+            match &mut path {
+                ModuleInstantiatePath::Package { calls, .. }
+                | ModuleInstantiatePath::Alias { calls, .. }
+                | ModuleInstantiatePath::Visible { calls, .. } => calls.push(call),
+            }
+            if self.bump_if_token(Token::Period) {
+                continue;
+            }
+            let import_name = if self.bump_if_keyword("\\as") {
+                self.expect_ident()?
+            } else {
+                name
+            };
+            items.push(ModuleItem::Import {
+                path,
+                import_name: import_name.clone(),
+            });
+            spans.push(SourceSpan {
+                start,
+                end: self.span_at(self.pos - 1).end,
+            });
+            return Ok(Some(import_name));
+        }
     }
 
     // <specified_module> = <mod_name> "[" (<param: Ident> ":=" <arg: SExp> ",")* "]"
@@ -596,7 +627,10 @@ impl<'a> Parser<'a> {
                 if self.bump_if_token(Token::RBracket) {
                     break; // end of parameter list
                 }
-                self.expect_token(Token::Comma)?; // expect ','
+                self.expect_token(Token::Comma)?;
+                if self.bump_if_token(Token::RBracket) {
+                    break;
+                }
             }
         }
 
@@ -749,7 +783,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_use_macro(&mut self) -> Result<ModuleItem, ParseError> {
-        let path = self.parse_module_selection()?;
+        self.expect_token(Token::At)?;
+        let import_name = self.expect_ident()?;
         self.expect_token(Token::Period)?;
         let macro_name = self.expect_ident()?;
         let name = if self.bump_if_keyword("\\as") {
@@ -757,9 +792,8 @@ impl<'a> Parser<'a> {
         } else {
             macro_name.clone()
         };
-        self.expect_token(Token::Semicolon)?;
         Ok(ModuleItem::UseMacro {
-            path,
+            import_name,
             macro_name,
             name,
         })
@@ -773,10 +807,7 @@ impl<'a> Parser<'a> {
             let def = self.parse_definition()?;
             return Ok(Some(def));
         }
-        if self.bump_if_keyword("\\import") {
-            let imp = self.parse_import()?;
-            return Ok(Some(imp));
-        }
+
         if self.bump_if_keyword("\\inductive") {
             let ind = self.parse_inductive_decl()?;
             return Ok(Some(ind));
@@ -787,9 +818,7 @@ impl<'a> Parser<'a> {
         if self.bump_if_keyword("\\macro") {
             return self.parse_macro_decl(false).map(Some);
         }
-        if self.bump_if_keyword("\\use") {
-            return self.parse_use_macro().map(Some);
-        }
+
         if self.peek() == Some(&Token::KeyWord("\\module")) {
             let module = self.parse_module()?;
             return Ok(Some(ModuleItem::ChildModule {
@@ -864,8 +893,40 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<ModuleItem>, Vec<SourceSpan>), ParseError> {
         let mut declarations = Vec::new();
         let mut spans = Vec::new();
+        if self.bump_if_keyword("\\import") {
+            self.expect_token(Token::LBrace)?;
+            while !self.bump_if_token(Token::RBrace) {
+                self.import_entry(None, &mut declarations, &mut spans)?;
+                if self.bump_if_token(Token::RBrace) {
+                    break;
+                }
+                self.expect_token(Token::Comma)?;
+            }
+            self.expect_token(Token::Semicolon)?;
+        }
+        if self.bump_if_keyword("\\use") {
+            self.expect_token(Token::LBrace)?;
+            while !self.bump_if_token(Token::RBrace) {
+                let start = self.span_at(self.pos).start;
+                declarations.push(self.parse_use_macro()?);
+                spans.push(SourceSpan {
+                    start,
+                    end: self.span_at(self.pos - 1).end,
+                });
+                if self.bump_if_token(Token::RBrace) {
+                    break;
+                }
+                self.expect_token(Token::Comma)?;
+            }
+            self.expect_token(Token::Semicolon)?;
+        }
         loop {
             let start = self.tokens.get(self.pos).map_or(0, |token| token.start);
+            if matches!(self.peek(), Some(Token::KeyWord("\\import" | "\\use"))) {
+                return Err(self.opening_error(
+                    "imports and macro uses must be in their ordered opening blocks",
+                ));
+            }
             let Some(item) = self.try_parse_module_item()? else {
                 break;
             };
@@ -999,13 +1060,21 @@ mod tests {
             r"\definition f[x: A, y]: A := x;",
             r"\module M(x: A, y) {}",
             r"\inductive T: \Set := | ctor: ;",
-            r"\import M[x := ] \as Alias;",
-            r"\import M[]. \as Alias;",
         ] {
             let tokens = lex_all(input).unwrap();
             let mut parser = Parser::new(&tokens);
             let error = parser.try_parse_module_item().unwrap_err();
             assert!(error.start > 0, "lost failure position: {input}: {error:?}");
+        }
+        for input in [
+            r"\import { @M[x := ] \as Alias };",
+            r"\import { @M[]. \as Alias };",
+        ] {
+            let error = parse_items(input).unwrap_err();
+            assert!(
+                error.start >= input.find('[').unwrap(),
+                "{input}: {error:?}"
+            );
         }
         let input = r"\definition f: A := x";
         let tokens = lex_all(input).unwrap();

@@ -38,9 +38,9 @@ expect = "reject"
 
 }
 \module Coherence {
-  \import \root.BundleSignatures[] \as Signatures;
+  \import { @BundleSignatures[] \as Signatures };
   \inductive Bit: \VType := | zero: Bit | one: Bit;
-  \definition different: Signatures.Correspondence := Signatures.Correspondence {
+  \definition different: @Signatures.Correspondence := @Signatures.Correspondence {
     T := Bit, program := Bit::zero, specification := Bit^::one, coherence := \refl(Bit^::zero),
   };
 }
@@ -142,16 +142,22 @@ expect = "accept"
   \structure Checked: \Set := { value: A, same: value = value, };
 }
 
-\module StructureImports {
+\module StructureImportsTypes {
   \inductive Unit: \Set := | unit: Unit;
-  \import \root.StructureSource[A := Unit] \as First;
-  \import \root.StructureSource[A := Unit] \as Second;
-  \definition checked: First.Checked := First.Checked {
+}
+\module StructureImports {
+  \import {
+    @StructureImportsTypes[] \as Inputs,
+    @StructureSource[A := @Inputs.Unit] \as First,
+    @StructureSource[A := @Inputs.Unit] \as Second,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition checked: @First.Checked := @First.Checked {
     value := Unit::unit,
     same := \refl(Unit::unit),
   };
-  \definition plain: First.Plain := First.Plain { value := Unit::unit, };
-  \definition shared[p: First.Plain]: Second.Plain := p;
+  \definition plain: @First.Plain := @First.Plain { value := Unit::unit, };
+  \definition shared[p: @First.Plain]: @Second.Plain := p;
   \definition projected: plain.value = Unit::unit := \refl(Unit::unit);
 }
 ```
@@ -237,10 +243,10 @@ expect = "accept"
 }
 
 \module ImportedStructureFields {
-  \import \root.StructureFieldNames[] \as S;
-  \definition value: S.Unit := S.sorted.Set;
-  \check S.a.Raw: \Set;
-  \check S.refined.same: S.refined.value = S.refined.value;
+  \import { @StructureFieldNames[] \as S };
+  \definition value: @S.Unit := @S.sorted.Set;
+  \check @S.a.Raw: \Set;
+  \check @S.refined.same: @S.refined.value = @S.refined.value;
 }
 ```
 
@@ -290,8 +296,8 @@ expect = "accept"
 }
 
 \module Consumer {
-  \import \root.Structures[] \as S;
-  \definition p: S.EqualPair[S.Unit] := S.pair;
+  \import { @Structures[] \as S };
+  \definition p: @S.EqualPair[@S.Unit] := @S.pair;
   \definition proof: p.first = p.second := p.same;
   \check p.same: p.first = p.second;
 }
@@ -440,12 +446,12 @@ expect = "accept"
       \Cast[Data] ({ data: Data \where Laws[data] });
   }
   \module Use(A: \Set, a: A) {
-    \import \parent.Definitions[A := A] \as D;
-    \definition inferred: D.Bundle := D.Bundle {
+    \import { @Definitions[A := A] \as D };
+    \definition inferred: @D.Bundle := @D.Bundle {
       value := a,
       required := \refl(a),
     };
-    \definition overridden: D.Bundle := D.Bundle {
+    \definition overridden: @D.Bundle := @D.Bundle {
       value := a,
       required := \refl(a),
       copy := \refl(a),

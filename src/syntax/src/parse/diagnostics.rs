@@ -44,6 +44,7 @@ pub enum OwnedToken {
     QuotedMacro(String),
     EscapedMacro(String),
     Ident(String),
+    At,
     Caret,
     Number(String),
     Metavariable(String),
@@ -83,6 +84,7 @@ impl Token<'_> {
             Self::QuotedMacro(text) => OwnedToken::QuotedMacro(text.to_owned()),
             Self::EscapedMacro(text) => OwnedToken::EscapedMacro(text.to_owned()),
             Self::Ident(text) => OwnedToken::Ident(text.to_owned()),
+            Self::At => OwnedToken::At,
             Self::Caret => OwnedToken::Caret,
             Self::Number(text) => OwnedToken::Number(text.to_owned()),
             Self::Metavariable(text) => OwnedToken::Metavariable(text.to_owned()),
@@ -146,6 +148,7 @@ impl std::fmt::Display for Expected {
 }
 #[derive(artifact::Relocate, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ParseErrorKind {
+    Opening(&'static str),
     Expected {
         expected: Expected,
         found: Option<OwnedToken>,
@@ -202,6 +205,7 @@ pub enum ParseErrorKind {
 impl std::fmt::Display for ParseErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Opening(message) => f.write_str(message),
             Self::Expected { expected, found } => {
                 write!(f, "expected {expected}, found ")?;
                 match found {
@@ -303,6 +307,7 @@ impl ParseErrorKind {
     pub fn diagnostic_data(&self) -> ::diagnostics::DiagnosticData {
         use ::diagnostics::DiagnosticData as Data;
         match self {
+            Self::Opening(message) => Data::new("syntax.ModuleOpening").with("message", *message),
             Self::Expected { expected, found } => {
                 let mut data =
                     Data::new("syntax.Expected").with("expected", expected.diagnostic_data());
@@ -381,6 +386,7 @@ impl OwnedToken {
             Self::Ident(text) => {
                 ::diagnostics::DiagnosticData::new("syntax.Token.Ident").with("text", text.clone())
             }
+            Self::At => ::diagnostics::DiagnosticData::new("syntax.Token.At"),
             Self::Caret => ::diagnostics::DiagnosticData::new("syntax.Token.Caret"),
             Self::Number(text) => {
                 ::diagnostics::DiagnosticData::new("syntax.Token.Number").with("text", text.clone())

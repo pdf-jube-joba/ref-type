@@ -44,15 +44,15 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
         "A/src/Types.ref",
         r"\inductive Two: \Set := | a: Two | b: Two;",
     );
-    let outer = r"\import \root.Types[] \as T;
-        \module Family(x: T.Two) {
-            \definition a: T.Two := T.Two::a;
-            \definition captured: T.Two := x;
-            \module Inner(y: T.Two);
+    let outer = r"\import { @Types[] \as T };
+        \module Family(x: @T.Two) {
+            \definition a: @T.Two := @T.Two::a;
+            \definition captured: @T.Two := x;
+            \module Inner(y: @T.Two);
         }";
     fixture.write(
         "A/src/Outer/Family/Inner.ref",
-        r"\definition chosen: T.Two := captured;",
+        r"\definition chosen: @T.Two := captured;",
     );
     fixture.write("A/src/Outer.ref", outer);
     fixture.write(
@@ -74,15 +74,13 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
         );
         fixture.write(
             &format!("{package}/src/Prelude.ref"),
-            r"\import A.Sibling[] \as S; \definition pass[P: \Prop][p: P]: P := S.id P p;",
+            r"\import { A.Sibling[] \as S }; \definition pass[P: \Prop][p: P]: P := @S.id P p;",
         );
         fixture.write(
             &format!("{package}/src/Proof.ref"),
             &format!(
-                r"\import A.Types[] \as T;
-            \import A.Outer[].Family[x := T.Two::{actual}].Inner[y := T.Two::a] \as {alias};
-            \import \root.Prelude[] \as P;
-            \definition law: {alias}.chosen = T.Two::{actual} := \refl(T.Two::{actual});
+                r"\import {{ A.Types[] \as T, A.Outer[].Family[x := @T.Two::{actual}].Inner[y := @T.Two::a] \as {alias}, @Prelude[] \as P }};
+            \definition law: @{alias}.chosen = @T.Two::{actual} := \refl(@T.Two::{actual});
             \infer law;"
             ),
         );
@@ -104,7 +102,7 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     };
     let (cold, cold_report) = run("B", "reference");
     assert!(cold.status.success(), "{}", output_details(&cold));
-    let store = Path::new("typed-units-v2/artifacts");
+    let store = Path::new("typed-units-v3/artifacts");
     let reference = fixture.0.join("reference").join(store);
     let records = manifests(&reference);
     let relative = records
@@ -206,8 +204,8 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     );
     assert_generic_import(&second_report);
 
-    let orphan = fixture.0.join("orphan/typed-units-v2");
-    let original = fixture.0.join("reference/typed-units-v2");
+    let orphan = fixture.0.join("orphan/typed-units-v3");
+    let original = fixture.0.join("reference/typed-units-v3");
     copy_tree(&original.join("objects"), &orphan.join("objects"));
     for (path, _) in &records {
         let pending = orphan
@@ -256,4 +254,86 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     );
     assert!(!package.status.success());
     assert_eq!(report["checking"]["package_writes"], 0);
+}
+
+#[test]
+fn edits_to_an_external_childs_declaration_scope_match_focused_and_whole_checks() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("values/ref.toml", "[package]\nname='values'");
+    fixture.write(
+        "values/src/root.ref",
+        r"\module Types { \inductive Two: \Set := | a: Two | b: Two; }
+        \module Fixed(A: \Set, x: A) { \definition chosen: A := x; }",
+    );
+    fixture.write(
+        "app/ref.toml",
+        "[package]\nname='app'\n[dependencies]\nvalues={path='../values'}",
+    );
+    fixture.write("app/src/root.ref", r"\module Parent;");
+    let parent = r"\import { values.Types[] \as T, values.Fixed[A := @T.Two, x := @T.Two::a] \as F };
+        \definition captured: @T.Two := @F.chosen;
+        \macro selected() := captured;
+        \module Proof;";
+    fixture.write("app/src/Parent.ref", parent);
+    fixture.write(
+        "app/src/Parent/Proof.ref",
+        r"\definition law: selected!{} = @T.Two::a := \refl(@T.Two::a); \infer law;",
+    );
+    let run = |focused: bool, cache: &str| {
+        let mut args = vec!["--diagnostics", "compact", "--cache-dir", cache];
+        if focused {
+            args.extend(["--module", "app.Parent.Proof", "--module-only"]);
+        }
+        fixture.check_with_report(&fixture.0.join("app"), &args)
+    };
+    let (focused, _) = run(true, "focus-cache");
+    let (whole, _) = run(false, "whole-cache");
+    assert!(focused.status.success(), "{}", output_details(&focused));
+    assert!(whole.status.success(), "{}", output_details(&whole));
+    assert_eq!(focused.stdout, whole.stdout);
+    for (case, edit) in [
+        (
+            "argument",
+            parent.replace("x := @T.Two::a", "x := @T.Two::b"),
+        ),
+        ("binding", parent.replace(":= @F.chosen;", ":= @T.Two::b;")),
+        ("macro", parent.replace(":= captured;", ":= @T.Two::b;")),
+    ] {
+        fixture.write("app/src/Parent.ref", &edit);
+        let (warm, report) = run(true, "focus-cache");
+        let (cold, reference) = run(true, &format!("fresh-{case}"));
+        let (build, _) = run(false, "whole-cache");
+        assert!(!cold.status.success(), "{case}: {}", output_details(&cold));
+        assert_eq!(warm.status.code(), cold.status.code(), "{case}");
+        assert_eq!(build.status.code(), cold.status.code(), "{case}");
+        assert_eq!(warm.stderr, cold.stderr, "{case}");
+        let build_error = std::str::from_utf8(&build.stderr).unwrap();
+        let focused_error = std::str::from_utf8(&cold.stderr).unwrap();
+        assert_eq!(
+            build_error
+                .strip_suffix("Checking failed: project (exit status: 1)\n")
+                .unwrap(),
+            focused_error
+                .strip_suffix("Checking failed: app.Parent.Proof (exit status: 1)\n")
+                .unwrap(),
+            "{case}"
+        );
+        assert_eq!(
+            report["verified_modules"], reference["verified_modules"],
+            "{case}"
+        );
+        assert_eq!(report["checking"]["package_writes"], 0);
+        assert!(
+            report["checking"]["scope_hits"].as_u64().unwrap() > 0,
+            "{case}: {report}"
+        );
+        assert!(
+            report["checked_modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p[0] != "values"),
+            "{case}: {report}"
+        );
+    }
 }

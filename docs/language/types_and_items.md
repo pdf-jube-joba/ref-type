@@ -20,7 +20,7 @@ Constructors, projections, and associated definitions must have distinct names.
 ```text
 List[A]::nil
 List[A]::singleton x
-Import.List[A]::singleton x
+@Import.List[A]::singleton x
 ```
 
 A type named by `\definition` can also be used for constructor access and induction if it unfolds to an inductive type.

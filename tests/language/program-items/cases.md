@@ -282,8 +282,8 @@ expect = "accept"
   \definition First::second: Second := second;
 }
 \module Consumer {
-  \import \root.Source[] \as S;
-  \check S.First::second: S.Second;
+  \import { @Source[] \as S };
+  \check @S.First::second: @S.Second;
 }
 ```
 
@@ -321,10 +321,10 @@ expect = "accept"
 }
 
 \module CertifiedConsumer {
-  \import \root.CertifiedSteps[] \as S;
-  \definition boxed: \Box[\F(S.Bit)] := \box[_](S.Owner[S.Bit]::result);
+  \import { @CertifiedSteps[] \as S };
+  \definition boxed: \Box[\F(@S.Bit)] := \box[_](@S.Owner[@S.Bit]::result);
   \normalize \squash[_](boxed);
-  \normalize S.Owner[S.Bit]::result;
+  \normalize @S.Owner[@S.Bit]::result;
 }
 ```
 
@@ -358,37 +358,49 @@ expect = "accept"
   \definition List[A: \VType]::singleton[a: A]: \F(List[A]) :=
     \return List[A]::cons a List[A]::empty;
 }
-\module Consumer {
+\module ConsumerTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Source[X := Unit, x := Unit::unit] \as S;
-  \check S.Duo[Unit, Unit]::get_x: Unit;
-  \check S.List[Unit]::is_empty S.List[Unit]::empty: \F(Unit);
-  \check S.Empty::empty: S.Empty;
-  \check S.Duo[Unit, Unit]::make Unit::unit Unit::unit: \F(S.Duo[Unit, Unit]);
-  \normalize S.Duo[Unit, Unit]::make Unit::unit Unit::unit;
+}
+\module Consumer {
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as S,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
+  \check @S.Duo[Unit, Unit]::get_x: Unit;
+  \check @S.List[Unit]::is_empty @S.List[Unit]::empty: \F(Unit);
+  \check @S.Empty::empty: @S.Empty;
+  \check @S.Duo[Unit, Unit]::make Unit::unit Unit::unit: \F(@S.Duo[Unit, Unit]);
+  \normalize @S.Duo[Unit, Unit]::make Unit::unit Unit::unit;
   \normalize
-    \bind f: \U(Unit ~> \F(Unit)) <- S.Thunked[Unit]::thunk S.Thunked[Unit]::identity \in
+    \bind f: \U(Unit ~> \F(Unit)) <- @S.Thunked[Unit]::thunk @S.Thunked[Unit]::identity \in
     \force f Unit::unit;
-  \normalize S.List[Unit]::singleton Unit::unit;
-  \definition package: \Box[S.Duo[Unit, Unit] ~> \F(Unit)] := \box[_](S.Duo[Unit, Unit]::left_again);
+  \normalize @S.List[Unit]::singleton Unit::unit;
+  \definition package: \Box[@S.Duo[Unit, Unit] ~> \F(Unit)] := \box[_](@S.Duo[Unit, Unit]::left_again);
   \normalize \squash[_](package);
 }
 
 \module Reexport(X: \VType, x: X) {
-  \import \root.Source[X := X, x := x] \as S;
-  \definition empty: S.Empty := S.Empty::empty;
+  \import { @Source[X := X, x := x] \as S };
+  \definition empty: @S.Empty := @S.Empty::empty;
   \definition identity[a: X]: \F(X) := \return a;
 }
-\module Again {
+\module AgainTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Reexport[X := Unit, x := Unit::unit] \as R;
-  \import \root.Source[X := Unit, x := Unit::unit] \as S1;
-  \import \root.Source[X := Unit, x := Unit::unit] \as S2;
-  \check S1.Empty::empty: S1.Empty;
-  \check S2.Empty::empty: S2.Empty;
-  \definition same: S2.Empty := S1.Empty::empty;
-  \definition through_outer: S1.Empty := R.empty;
-  \normalize R.identity Unit::unit;
+}
+\module Again {
+  \import {
+    @AgainTypes[] \as Inputs,
+    @Reexport[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as R,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as S1,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as S2,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
+  \check @S1.Empty::empty: @S1.Empty;
+  \check @S2.Empty::empty: @S2.Empty;
+  \definition same: @S2.Empty := @S1.Empty::empty;
+  \definition through_outer: @S1.Empty := @R.empty;
+  \normalize @R.identity Unit::unit;
 }
 ```
 
@@ -408,9 +420,11 @@ expect = "accept"
   \definition Empty::empty: Empty := Empty {};
 }
 \module Consumer {
-  \import \root.Source[] \as Left;
-  \import \root.Source[] \as Right;
-  \definition same: Right.Empty := Left.Empty::empty;
+  \import {
+    @Source[] \as Left,
+    @Source[] \as Right,
+  };
+  \definition same: @Right.Empty := @Left.Empty::empty;
 }
 ```
 

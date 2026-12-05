@@ -12,18 +12,16 @@ use ::syntax::{parse, syntax::SurfaceMeta};
 fn diamond_import_chains_keep_namespace_growth_linear() {
     let mut source = String::from(
         r"\module Base { \inductive Unit: \Set := | unit: Unit; }
-          \module Layer0 { \import \root.Base[] \as B;
-            \definition value: B.Unit := B.Unit::unit; }",
+          \module Layer0 { \import { @Base[] \as B };
+            \definition value: @B.Unit := @B.Unit::unit; }",
     );
     for level in 1..10 {
         let previous = level - 1;
         source.push_str(&format!(
             r"\module Layer{level} {{
-                \import \root.Layer{previous}[] \as Left;
-                \import \root.Layer{previous}[] \as Right;
-                \definition agree: Left.value = Right.value := \refl(Left.value);
-                \import \root.Base[] \as B;
-                \definition value: B.Unit := Left.value;
+                \import {{ @Layer{previous}[] \as Left, @Layer{previous}[] \as Right, @Base[] \as B }};
+                \definition agree: @Left.value = @Right.value := \refl(@Left.value);
+                \definition value: @B.Unit := @Left.value;
             }}"
         ));
     }
@@ -48,7 +46,7 @@ fn final_lowering_does_not_force_unused_instance_items() {
             \definition second: \Set(0) := A;
         }
         \module Consumer(A: \Set(0)) {
-            \import \root.Source[A := A] \as source;
+            \import { @Source[A := A] \as source };
         }
     "#;
     let modules = parse::str_parse_modules(source).unwrap();
@@ -63,24 +61,18 @@ fn final_lowering_does_not_force_unused_instance_items() {
 }
 
 #[test]
-fn direct_definition_specialization_preserves_dependent_carriers_and_scopes() {
+fn term_families_preserve_dependent_carriers_and_scopes() {
     let source = r"
         \module Family(A: \Set) {
-            \module At(x: A) {
-                \structure Pair: \Set := { value: A, equality: value = x };
-                \definition Carrier: \Set := Pair;
-                \definition point: Carrier := Pair { value := x, equality := \refl(x) };
-                \definition value: A := x;
-                \definition withValue[y: A][proof: y = x]: Pair := Pair { value := y, equality := proof };
-            }
-            \definition Carrier[x: A]: \Set := At[x := x].Carrier;
-            \definition point[x: A]: Carrier x := At[x := x].point;
-            \definition first[x, y: A]: A := At[x := x].value;
-            \definition second[x, y: A]: A := At[x := y].value;
+            \structure Pair[x: A]: \Set := { value: A, equality: value = x };
+            \definition Carrier[x: A]: \Set := Pair[x];
+            \definition point[x: A]: Carrier x := Pair[x] { value := x, equality := \refl(x) };
+            \definition first[x, y: A]: A := (point x).value;
+            \definition second[x, y: A]: A := (point y).value;
             \definition firstLaw[x, y: A]: first x y = x := \refl(x);
             \definition secondLaw[x, y: A]: second x y = y := \refl(y);
             \definition projection[x: A]: (point x).value = x := \refl(x);
-            \definition explicit[x: A]: Carrier x := At[x := x].withValue x (\refl(x));
+            \definition explicit[x: A]: Carrier x := Pair[x] { value := x, equality := \refl(x) };
             \definition explicitProjection[x: A]: (explicit x).value = x := \refl(x);
         }
     ";

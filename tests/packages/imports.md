@@ -1,8 +1,8 @@
 # Package imports and external modules
 
-## Packages resolve temporary module expressions
+## Package and local imports agree on their arguments
 
-Instantiations of an external dependency and a module in the same package can be used as carriers with the same type arguments substituted.
+A dependency import and a local import agree on their carrier when both select the same type parameter.
 
 ```toml case
 id = "packages-resolve-temporary-module-expressions"
@@ -33,11 +33,13 @@ shared = { path = "../shared" }
 \module Local(A: \Set) {
   \definition Carrier: \Set := A;
 }
-        \module Consumer {
-            \definition dependency[A: \Set]: \Set := shared.Family[A := A].Carrier;
-            \definition rooted[A: \Set]: \Set := \root.Local[A := A].Carrier;
-            \definition same[A: \Set][x: dependency A]: rooted A := x;
-        }
+\module Consumer(A: \Set) {
+  \import {
+    shared.Family[A := A] \as Dependency,
+    @Local[A := A] \as Local,
+  };
+  \definition same[x: @Dependency.Carrier]: @Local.Carrier := x;
+}
 ```
 
 ## Packages resolve dependencies and local children
@@ -71,8 +73,8 @@ shared = { path = "../shared" }
 
 ```ref file=left/src/root.ref
 \module Source {
-  \import shared.Truth[] \as T;
-  \definition proposition: \Prop := T.proposition;
+  \import { shared.Truth[] \as T };
+  \definition proposition: \Prop := @T.proposition;
 }
 ```
 
@@ -85,8 +87,8 @@ shared = { path = "../shared" }
 
 ```ref file=right/src/root.ref
 \module Source {
-  \import shared.Truth[] \as T;
-  \definition proposition: \Prop := T.proposition;
+  \import { shared.Truth[] \as T };
+  \definition proposition: \Prop := @T.proposition;
 }
 ```
 
@@ -99,16 +101,18 @@ right = { path = "../right" }
 ```
 
 ```ref file=app/src/root.ref
+\module Child {
+  \definition proposition: \Prop := \forall (P: \Prop) -> P -> P;
+}
 \module Client {
-  \module Child {
-    \definition proposition: \Prop := \forall (P: \Prop) -> P -> P;
-  }
-  \import .Child[] \as Local;
-  \import left.Source[] \as L;
-  \import right.Source[] \as R;
-  \definition fromLeft: \Prop := L.proposition;
-  \definition fromRight: \Prop := R.proposition;
-  \definition fromChild: \Prop := Local.proposition;
+  \import {
+    @Child[] \as Local,
+    left.Source[] \as L,
+    right.Source[] \as R,
+  };
+  \definition fromLeft: \Prop := @L.proposition;
+  \definition fromRight: \Prop := @R.proposition;
+  \definition fromChild: \Prop := @Local.proposition;
 }
 ```
 
@@ -175,14 +179,20 @@ expect = "accept"
 
 ```ref file=src/root.ref
 \module Source(X: \VType, x: X);
-\module Consumer {
+\module ConsumerTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Source[X := Unit, x := Unit::unit] \as S;
-  \import \root.Source[X := Unit, x := Unit::unit].Child[] \as C;
-  \check S.value: Unit;
-  \check S.result: \F(Unit);
-  \check C.value: Unit;
-  \definition package: \Box[\F(Unit)] := \box[\F(Unit)](\return(C.value));
+}
+\module Consumer {
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as S,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit].Child[] \as C,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
+  \check @S.value: Unit;
+  \check @S.result: \F(Unit);
+  \check @C.value: Unit;
+  \definition package: \Box[\F(Unit)] := \box[\F(Unit)](\return(@C.value));
   \normalize \squash[\F(Unit)](package);
 }
 ```
@@ -215,12 +225,12 @@ expect = "accept"
 ```
 
 ```ref file=src/Parent.ref
-\import \root.Source[] \as Shared;
+\import { @Source[] \as Shared };
 \module Child;
 ```
 
 ```ref file=src/Parent/Child.ref
-\definition inherited: \Prop := Shared.value;
+\definition inherited: \Prop := @Shared.value;
 ```
 
 ## Parent and external references share checked child declarations
@@ -238,12 +248,14 @@ expect = "accept"
   \module Child {
     \definition marker: \Prop := \forall (P: \Prop) -> P -> P;
   }
-  \import \root.Parent[].Child[] \as Local;
-  \infer Local.marker;
+  \module LocalCheck {
+    \import { @Child[] \as Local };
+    \infer @Local.marker;
+  }
 }
 \module Other {
-  \import \root.Parent[].Child[] \as External;
-  \infer External.marker;
+  \import { @Parent[].Child[] \as External };
+  \infer @External.marker;
 }
 ```
 

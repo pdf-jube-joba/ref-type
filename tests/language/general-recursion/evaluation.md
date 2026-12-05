@@ -537,13 +537,19 @@ expect = "accept"
     };
 }
 
-\module StepMatch {
-  \inductive Unit: \Set := | unit: Unit;
+\module StepMatchTypes {
   \inductive Bit: \VType :=
   | zero: Bit
   | one: Bit
   ;
-  \import \root.ParameterizedStepMatch[A := Bit] \as Param;
+}
+\module StepMatch {
+  \import {
+    @StepMatchTypes[] \as Inputs,
+    @ParameterizedStepMatch[A := @Inputs.Bit] \as Param,
+  };
+  \inductive Unit: \Set := | unit: Unit;
+  \definition Bit: \VType := @Inputs.Bit;
 
   \definition same: \forall (x: \RunStep[Unit, Unit]) -> x = x :=
     \step-match x: \RunStep[Unit, Unit] \return x = x \with {
@@ -569,7 +575,7 @@ expect = "accept"
   \normalize same finishedStep;
   \normalize continueResult;
   \normalize finishResult;
-  \normalize (\force Param.select) (\finish[Bit, Bit](Bit::one));
+  \normalize (\force @Param.select) (\finish[Bit, Bit](Bit::one));
   \normalize \squash[_](boxedContinue);
 }
 ```

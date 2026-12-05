@@ -242,26 +242,34 @@ expect = "accept"
   }
 }
 
-\module Consumer {
+\module ConsumerTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Source[X := Unit, x := Unit::unit] \as S;
-  \import \root.Source[X := Unit, x := Unit::unit] \as Again;
-  \import S.Child[] \as Child;
-  \use S.truth;
-  \use S.argument;
+}
+\module Consumer {
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as S,
+    @Source[X := @Inputs.Unit, x := @Inputs.Unit::unit] \as Again,
+    @S.Child[] \as Child,
+  };
+  \use {
+    @S.truth,
+    @S.argument,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
 
   \inductive Bool: \Set := | other: Bool;
-  \definition programValue: S.Bool := S.value;
-  \definition reflectedValue: S.Bool^ := S.value^;
-  \definition sharedCarrier: Again.Bool^ := reflectedValue;
-  \definition childValue: S.Bool^ := Child.inherited;
-  \definition fromMacro: S.Bool^ := truth!{};
+  \definition programValue: @S.Bool := @S.value;
+  \definition reflectedValue: @S.Bool^ := @S.value^;
+  \definition sharedCarrier: @Again.Bool^ := reflectedValue;
+  \definition childValue: @S.Bool^ := @Child.inherited;
+  \definition fromMacro: @S.Bool^ := truth!{};
   \definition fromParameterMacro: Unit^ := argument!{};
-  \definition specialized: S.Wrap^[Unit^] := S.wrapped;
-  \definition specializationAgrees: S.unwrap specialized = Unit^::unit := \refl(Unit^::unit);
+  \definition specialized: @S.Wrap^[Unit^] := @S.wrapped;
+  \definition specializationAgrees: @S.unwrap specialized = @Inputs.Unit^::unit := \refl(@Inputs.Unit^::unit);
 
   \definition powerset: \Pow (Unit^) := { u : Unit^ \where u = u };
-  \definition logicalArgument: S.Wrap^[\Pow (Unit^)] := S.Wrap^::wrap powerset;
+  \definition logicalArgument: @S.Wrap^[\Pow (Unit^)] := @S.Wrap^::wrap powerset;
 }
 ```
 

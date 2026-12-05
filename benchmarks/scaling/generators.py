@@ -11,18 +11,27 @@ def definitions(width, carrier="A"):
 
 
 def namespace(root, width, imports, local=False):
-    lines = [rf"\module Source(A: \Set) {{ {definitions(width)} }}",
-             r"\inductive Unit: \Set := | unit: Unit;"]
+    source = rf"\module Source(A: \Set) {{ {definitions(width)} }}"
+    if local:
+        uses = [
+            rf"\module Local{i}(A: \Set) {{ \import {{ @Source[A := A] \as S }}; "
+            rf"\definition use[x: A]: A := @S.id0 x; }}"
+            for i in range(imports)
+        ]
+        return package(root, "namespaces", [], "\n".join([source, r"\module Main {", *uses, "}"]))
+    entries = [r"@Types[] \as U"]
+    uses = []
     for i in range(imports):
-        if local:
-            lines.append(rf"\definition use{i}[A: \Set][x: A]: A := Source[A := A].id0 x;")
-        elif i % 2:
-            lines.extend([rf"\import Source[A := Unit -> Unit] \as S{i};",
-                          rf"\definition use{i}[x: Unit]: Unit := S{i}.id0 (\fun (y: Unit) => y) x;"])
+        if i % 2:
+            entries.append(rf"@Source[A := @U.Unit -> @U.Unit] \as S{i}")
+            uses.append(rf"\definition use{i}[x: @U.Unit]: @U.Unit := @S{i}.id0 (\fun (y: @U.Unit) => y) x;")
         else:
-            lines.extend([rf"\import Source[A := Unit] \as S{i};",
-                          rf"\definition use{i}: Unit := S{i}.id0 Unit::unit;"])
-    return package(root, "namespaces", [], "\\module Main {\n" + "\n".join(lines) + "\n}")
+            entries.append(rf"@Source[A := @U.Unit] \as S{i}")
+            uses.append(rf"\definition use{i}: @U.Unit := @S{i}.id0 @U.Unit::unit;")
+    imports_block = r"\import { " + ", ".join(entries) + " };"
+    lines = [source, r"\module Types { \inductive Unit: \Set := | unit: Unit; }",
+             r"\module Main {", imports_block, *uses, "}"]
+    return package(root, "namespaces", [], "\n".join(lines))
 
 
 def chain(root, size, width):
@@ -31,9 +40,9 @@ def chain(root, size, width):
         name = f"p{i}"
         lines = [r"\module Core {"]
         if previous:
-            lines.append(rf"\import {previous}.Core[] \as D;")
+            lines.append(rf"\import {{ {previous}.Core[] \as D }};")
         for j in range(width):
-            body = rf"D.p{j}" if previous else r"\forall (P: \Prop) -> P -> P"
+            body = rf"@D.p{j}" if previous else r"\forall (P: \Prop) -> P -> P"
             lines.append(rf"\definition p{j}: \Prop := {body};")
         lines.append("}")
         entry = package(root, name, [previous] if previous else [], "\n".join(lines))
@@ -47,7 +56,7 @@ def consumers(root, size, width):
     for i in range(size):
         name = f"user{i}"
         names.append(name)
-        package(root, name, ["base"], r"\module Use(A: \Set) { \import base.Core[A := A] \as B; \definition id[x: A]: A := B.id0 x; }")
+        package(root, name, ["base"], r"\module Use(A: \Set) { \import { base.Core[A := A] \as B }; \definition id[x: A]: A := @B.id0 x; }")
     return workspace(root, names)
 
 
@@ -63,12 +72,9 @@ def independent(root, size, width, *, name="groups"):
                 rf"\definition value{j}: T{j} := id{j} T{j}::zero;",
             ])
         groups.append(rf"\module G{i} {{ " + "\n".join(declarations) + " }")
-    reads = []
-    for i in range(size):
-        reads.extend([
-            rf"\import \root.G{i}[] \as G{i};",
-            rf"\definition value{i}: G{i}.Carrier0 := G{i}.value0;",
-        ])
+    entries = ", ".join(rf"@G{i}[]" for i in range(size))
+    reads = [rf"\import {{ {entries} }};"]
+    reads.extend(rf"\definition value{i}: @G{i}.Carrier0 := @G{i}.value0;" for i in range(size))
     groups.append(r"\module ReadBack { " + "\n".join(reads) + " }")
     return package(root, name, [], "\n".join(groups))
 
@@ -83,12 +89,13 @@ def checkpoint_disk(root, size, width):
 def layered(root, size, width):
     def layer(name, dependencies):
         lines = [r"\module Core {"]
-        for i, dependency in enumerate(dependencies):
-            lines.append(rf"\import {dependency}.Core[] \as Dep{i};")
+        if dependencies:
+            entries = ", ".join(rf"{dep}.Core[] \as Dep{i}" for i, dep in enumerate(dependencies))
+            lines.append(rf"\import {{ {entries} }};")
         for j in range(width):
             if dependencies:
-                parts = " -> ".join(f"Dep{i}.p{j}" for i in range(len(dependencies)))
-                value = f"{parts} -> Dep0.p{j}"
+                parts = " -> ".join(f"@Dep{i}.p{j}" for i in range(len(dependencies)))
+                value = f"{parts} -> @Dep0.p{j}"
             else:
                 value = r"\forall (P: \Prop) -> P -> P"
             lines.append(rf"\definition p{j}: \Prop := {value};")

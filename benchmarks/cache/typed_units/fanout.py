@@ -18,15 +18,16 @@ def generate(root):
     write("A/src/Shared.ref", "\n".join(
         rf"\definition id{i}[T: \Prop][t: T]: T := t;" for i in range(512)))
     for i, name in enumerate(sides):
-        write(f"A/src/{name}.ref", rf"\import \root.Shared[] \as S; "
-              rf"\definition f[T: \Prop][t: T]: T := S.id{i} T t;")
+        write(f"A/src/{name}.ref", rf"\import {{ @Shared[] \as S }}; "
+              rf"\definition f[T: \Prop][t: T]: T := @S.id{i} T t;")
     for consumer in ["B", "D"]:
         write(f"{consumer}/ref.toml",
               f"[package]\nname='{consumer}'\n[dependencies]\nA={{path='../A'}}")
         write(f"{consumer}/src/root.ref", r"\module Proof;")
-        write(f"{consumer}/src/Proof.ref", "\n".join(
-            rf"\import A.{name}[] \as S{i}; \definition law{i}[T: \Prop][t: T]: T := S{i}.f T t;"
-            for i, name in enumerate(sides)) + r" \infer law0;")
+        imports = ", ".join(rf"A.{name}[] \as S{i}" for i, name in enumerate(sides))
+        laws = [rf"\definition law{i}[T: \Prop][t: T]: T := @S{i}.f T t;"
+                for i in range(len(sides))]
+        write(f"{consumer}/src/Proof.ref", "\n".join([rf"\import {{ {imports} }};", *laws, r"\infer law0;"]))
 
 
 def main():

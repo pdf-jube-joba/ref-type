@@ -108,6 +108,7 @@ pub(crate) fn pattern_captures(
                         | "!"
                         | "::"
                         | "^"
+                        | "@"
                 ) {
                     return Err(crate::error::Error::ReservedMacroToken {
                         token: (token.0).to_owned(),

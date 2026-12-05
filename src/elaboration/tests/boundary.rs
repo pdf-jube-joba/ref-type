@@ -22,19 +22,11 @@ fn structure_signature_term_diagnostics_identify_the_reference_and_suggest_a_sor
         (
             r"\module Library { \structure A[Carrier: \Set] := { op1: Carrier }; }
             \module Playground {
-                \import \root.Library[] \as L;
+                \import { @Library[] \as L };
                 \definition F: \forall (Carrier: \Set) -> \Set :=
-                    \fun (Carrier: \Set) => L.A[Carrier];
+                    \fun (Carrier: \Set) => @L.A[Carrier];
             }",
-            "L.A",
-        ),
-        (
-            r"\module Library { \structure A[Carrier: \Set] := { op1: Carrier }; }
-            \module Playground {
-                \definition F: \forall (Carrier: \Set) -> \Set :=
-                    \fun (Carrier: \Set) => \root.Library[].A[Carrier];
-            }",
-            "Library.A",
+            "@L.A",
         ),
     ] {
         let source = Arc::new(SourceFile {
@@ -59,14 +51,7 @@ fn structure_signature_term_diagnostics_identify_the_reference_and_suggest_a_sor
         assert_eq!(data.arguments["access_path"], reference.into());
         let location = diagnostic.location.unwrap();
         let snippet = &source.text[location.span.start..location.span.end];
-        assert_eq!(
-            snippet,
-            if reference == "Library.A" {
-                "\\root.Library[].A"
-            } else {
-                reference
-            }
-        );
+        assert_eq!(snippet, reference);
     }
 }
 
@@ -138,7 +123,7 @@ fn checking_uses_binding_ids_and_keeps_a_reusable_hir() {
 fn resolved_module_routes_are_independent_of_display_names() {
     let mut project = resolve(
         r"\module Base { \module Inner { \definition P: \Prop := \forall (A: \Prop) -> A -> A; } }
-        \module Use { \import \root.Base[] \as B; \import B.Inner[] \as I; \definition Q: \Prop := I.P; }",
+        \module Use { \import { @Base[] \as B, @B.Inner[] \as I }; \definition Q: \Prop := @I.P; }",
     );
     for module in &mut project.modules {
         let ModuleBody::Inline(items) = &mut module.body else {
@@ -190,20 +175,14 @@ fn nested_imports_preserve_structure_field_argument_environments() {
   }
 }
 \module Sequence(C: \Set) {
-  \import \root.Base[] \as B;
-  \import B.Identity[A := C] \as I;
-  \import B.Transform[B := I.complex] \as M;
-  \import B.Transform[B := M.complex] \as T;
-  \definition middle: B.Complex := T.complex;
+  \import { @Base[] \as B, @B.Identity[A := C] \as I, @B.Transform[B := @I.complex] \as M, @B.Transform[B := @M.complex] \as T };
+  \definition middle: @B.Complex := @T.complex;
   \module Mapping(D: \Set) {
-    \import \root.Sequence[C := C] \as S;
-    \import B.Check[A := C, f := S.middle.family.space] \as Check;
+    \import { @B.Check[A := C, f := @T.complex.family.space] \as Check };
   }
 }
 \module Consumer(D: \Set) {
-  \import \root.Base[] \as B;
-  \import \root.Sequence[C := D] \as S;
-  \import B.Check[A := D, f := S.middle.family.space] \as C;
+  \import { @Base[] \as B, @Sequence[C := D] \as S, @B.Check[A := D, f := @S.middle.family.space] \as C };
 }
 
 ",

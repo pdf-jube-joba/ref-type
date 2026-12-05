@@ -363,10 +363,10 @@ impl ModuleManager {
         base: Option<ModuleId>,
         calls: Vec<(Identifier, Vec<(Identifier, ModuleArgument)>)>,
     ) -> Result<ModuleId, crate::error::Error> {
-        self.bind_namespace_in_context(env, context, &Vec::new(), source, base, calls)
+        self.bind_namespace_stage(env, context, &Vec::new(), source, base, calls)
     }
 
-    pub(crate) fn bind_namespace_in_context(
+    pub(crate) fn bind_namespace_stage(
         &mut self,
         env: &mut CrateEnv,
         context: &mut ExpContext,
@@ -376,36 +376,6 @@ impl ModuleManager {
         calls: Vec<(Identifier, Vec<(Identifier, ModuleArgument)>)>,
     ) -> Result<ModuleId, crate::error::Error> {
         let _cost = timing::costs::Scope::enter("namespace.bind");
-        // A child's argument type can refer to declarations imported by its
-        // parameterized parent. Substituting parameters in the type expression
-        // alone does not specialize those declarations. Publish the parent
-        // namespace first so the child is checked with its declaration map.
-        let mut has_arguments = false;
-        let split = calls.iter().position(|(_, arguments)| {
-            let dependent_stage = has_arguments && !arguments.is_empty();
-            has_arguments |= !arguments.is_empty();
-            dependent_stage
-        });
-        if let Some(split) = split {
-            let mut prefix = calls;
-            let suffix = prefix.split_off(split);
-            let parent = self.bind_namespace_in_context(
-                env,
-                context,
-                program_context,
-                source,
-                base,
-                prefix,
-            )?;
-            return self.bind_namespace_in_context(
-                env,
-                context,
-                program_context,
-                env.binding(parent).source,
-                Some(parent),
-                suffix,
-            );
-        }
         let mut profile = super::profiling::ProfileTimer::start("REF_TYPE_PROFILE_MODULES", || {
             format!(
                 "modules phase=reference from={:?} source={source:?} base={base:?} context={:?} arguments={calls:?} environment={:?} location={:?}",

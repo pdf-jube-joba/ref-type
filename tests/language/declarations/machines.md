@@ -34,13 +34,13 @@ expect = "accept"
   \box[_](\force machine.run);
 }
 \module Open(A: \VType, a: A) {
-  \import \root.BundleSignatures[] \as Signatures;
-  \definition echo: Signatures.Machine := Signatures.Machine {
+  \import { @BundleSignatures[] \as Signatures };
+  \definition echo: @Signatures.Machine := @Signatures.Machine {
     State := A, Output := A,
     step := \thunk(\cfun(s: A) => \return(\finish[A, A](s))),
     terminates := \fun(s: A^)(P: _)(h: _) => h s (\fun(Q: \Prop)(q: Q) => q),
   };
-  \definition runbox: \Box[A ~> \F(A)] := Signatures.runBox echo;
+  \definition runbox: \Box[A ~> \F(A)] := @Signatures.runBox echo;
   \definition agrees:
     \squash[_](\boxapp(runbox, \box[_](\return a))) = a^ := \refl(a^);
 }
@@ -65,9 +65,9 @@ expect = "reject"
   };
 }
 \module WrongStep {
-  \import \root.Transitions[] \as T;
+  \import { @Transitions[] \as T };
   \inductive Unit: \VType := | unit: Unit;
-  \definition invalid: T.Machine := T.Machine {
+  \definition invalid: @T.Machine := @T.Machine {
     State := Unit,
     Output := Unit,
     step := \thunk (\cfun (state: Unit) => \return state),
@@ -115,7 +115,7 @@ expect = "accept"
 };
 }
 \module Bundles {
-  \import \root.BundleSignatures[] \as Signatures;
+  \import { @BundleSignatures[] \as Signatures };
   \inductive Unit: \VType := | unit: Unit;
   \structure Fixed: \Set := { value: Unit^, fixed: value = Unit^::unit };
   \definition fixed: Fixed := Fixed { value := Unit^::unit, fixed := \refl(Unit^::unit) };
@@ -125,7 +125,7 @@ expect = "accept"
   \definition computation: value fixed = Unit^::unit := \refl(Unit^::unit);
 
   \definition identityProgram: \U(Unit ~> \F(Unit)) := \thunk(\cfun(x: Unit) => \return x);
-  \definition identity: Signatures.Correspondence := Signatures.Correspondence {
+  \definition identity: @Signatures.Correspondence := @Signatures.Correspondence {
     T := \U(Unit ~> \F(Unit)),
     program := identityProgram,
     specification := \fun(x: Unit^) => x,
@@ -134,16 +134,16 @@ expect = "accept"
   \definition copy: identity.T := identity.program;
   \check identity.coherence: copy^ = identity.specification;
 
-  \definition echo: Signatures.Machine := Signatures.Machine {
+  \definition echo: @Signatures.Machine := @Signatures.Machine {
     State := Unit,
     Output := Unit,
     step := \thunk(\cfun(s: Unit) => \return(\finish[Unit, Unit](s))),
     terminates := \fun(s: Unit^) (P: _) (h: _) => h s (\fun(Q: \Prop)(q: Q) => q),
   };
-  \structure Nested := { machine: Signatures.Machine, correspondence: Signatures.Correspondence };
+  \structure Nested := { machine: @Signatures.Machine, correspondence: @Signatures.Correspondence };
   \definition wrapped: Nested := Nested {
     machine := echo,
-    correspondence := Signatures.Correspondence {
+    correspondence := @Signatures.Correspondence {
       T := identity.T,
       program := echo.run,
       specification := identity.specification,
@@ -160,7 +160,7 @@ expect = "accept"
     \refl(Unit^::unit);
   \definition implicitBeforeRun: echo.run^ Unit^::unit = Unit^::unit :=
     (\fun (x: _) (h: x = Unit^::unit) => h) _ (\refl(echo.run^ Unit^::unit));
-  \check echo.terminates Unit^::unit: Signatures.Terminates Unit^ Unit^ echo.step^ Unit^::unit;
+  \check echo.terminates Unit^::unit: @Signatures.Terminates Unit^ Unit^ echo.step^ Unit^::unit;
 }
 ```
 
@@ -178,22 +178,26 @@ expect = "accept"
 \module Generic(A: \VType) {
   \structure Correspondence := { T: \VType, program: T, specification: T^, coherence: program^ = specification };
 
-  \module Identity {
-    \definition T: \VType := \U(A ~> \F(A));
-    \definition program: T := \thunk(\cfun(x: A) => \return x);
-  }
+  \definition T: \VType := \U(A ~> \F(A));
+  \definition program: T := \thunk(\cfun(x: A) => \return x);
   \definition boxed: Correspondence := Correspondence {
-    T := \U(A ~> \F(A)), program := Identity[].program,
-    specification := \fun(x: A^) => x, coherence := \refl(Identity[].program^),
+    T := \U(A ~> \F(A)), program := program,
+    specification := \fun(x: A^) => x, coherence := \refl(program^),
   };
 }
-\module Use {
+\module UseTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.Generic[A := Unit] \as G;
+}
+\module Use {
+  \import {
+    @UseTypes[] \as Inputs,
+    @Generic[A := @Inputs.Unit] \as G,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
   \definition program: \U(Unit ~> Unit ~> Unit ~> \F(Unit)) :=
-    \thunk(\cfun(x: Unit)(y: Unit)(z: Unit) => (\force G.boxed.program) x);
-  \definition read[x: Unit^]: Unit^ := G.boxed.program^ x;
-  \definition identity: read Unit^::unit = Unit^::unit := \refl(Unit^::unit);
+    \thunk(\cfun(x: Unit)(y: Unit)(z: Unit) => (\force @G.boxed.program) x);
+  \definition read[x: Unit^]: Unit^ := @G.boxed.program^ x;
+  \definition identity: read @Inputs.Unit^::unit = @Inputs.Unit^::unit := \refl(@Inputs.Unit^::unit);
 }
 ```
 
@@ -237,14 +241,14 @@ expect = "accept"
 };
 }
 \module Machines {
-  \import \root.BundleSignatures[] \as Signatures;
+  \import { @BundleSignatures[] \as Signatures };
   \inductive State: \VType := | first: State | last: State;
   \definition step: \U(State ~> \F(\RunStep[State, State])) :=
     \thunk(\cfun(s: State) => \match s \in State \with {
       | first: \return(\continue[State, State](State::last))
       | last: \return(\finish[State, State](State::last))
     });
-  \definition Terminates[s: State^]: \Prop := Signatures.Terminates State^ State^ step^ s;
+  \definition Terminates[s: State^]: \Prop := @Signatures.Terminates State^ State^ step^ s;
   \definition lastTerminates: Terminates State^::last :=
     \fun(predicate: State^ -> \Prop)(h: _) => h State^::last (\fun(Q: \Prop)(q: Q) => q);
   \definition certificate: \forall(s: State^) -> Terminates s :=
@@ -252,7 +256,7 @@ expect = "accept"
       | first: \fun(predicate: State^ -> \Prop)(h: _) => h State^::first (lastTerminates predicate h)
       | last: lastTerminates
     };
-  \definition walk: Signatures.Machine := Signatures.Machine { State := State, Output := State, step := step, terminates := certificate };
+  \definition walk: @Signatures.Machine := @Signatures.Machine { State := State, Output := State, step := step, terminates := certificate };
   \definition first: walk.State := walk.State::first;
   \definition result: \F(walk.Output) := (\force walk.run) first;
   \definition computed: result^ = walk.Output^::last := \refl(walk.Output^::last);
@@ -264,7 +268,7 @@ expect = "accept"
       | first: State^::last
       | last: State^::last
     };
-  \definition finish: Signatures.Correspondence := Signatures.Correspondence {
+  \definition finish: @Signatures.Correspondence := @Signatures.Correspondence {
     T := \U(walk.State ~> \F(walk.Output)),
     program := walk.run,
     specification := specification,
@@ -276,10 +280,10 @@ expect = "accept"
   };
 }
 \module Consumer {
-  \import \root.Machines[] \as M;
-  \definition run: M.walk.State ~> \F(M.walk.Output) := \force M.walk.run;
-  \definition input: \Box[\F(M.walk.State)] := \box[\F(M.walk.State)](\return M.walk.State::first);
-  \definition computed: \squash[_](\boxapp(M.runbox, input)) = M.walk.Output^::last := \refl(M.walk.Output^::last);
+  \import { @Machines[] \as M };
+  \definition run: @M.walk.State ~> \F(@M.walk.Output) := \force @M.walk.run;
+  \definition input: \Box[\F(@M.walk.State)] := \box[\F(@M.walk.State)](\return @M.walk.State::first);
+  \definition computed: \squash[_](\boxapp(@M.runbox, input)) = @M.walk.Output^::last := \refl(@M.walk.Output^::last);
 }
 ```
 

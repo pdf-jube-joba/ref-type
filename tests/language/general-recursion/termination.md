@@ -244,8 +244,8 @@ p: \forall (s: A^) -> (\forall (P: A^ -> \Prop) ->
   | \continue next: P next
   | \finish output: \forall (Q: \Prop) -> Q -> Q
 }) (f^ s) -> P s) -> P s), a: A) {
-  \import \root.Generic[A := A, step := f, total := p] \as G;
-  \definition result: \F(A) := G.runCase a;
+  \import { @Generic[A := A, step := f, total := p] \as G };
+  \definition result: \F(A) := @G.runCase a;
   \normalize result;
 }
 ```

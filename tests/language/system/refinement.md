@@ -318,17 +318,17 @@ expect = "accept"
 }
 
 \module RefinedMembership(A: \Set, P: A -> \Prop, S: \Pow A) {
-  \import \root.Refinement[] \as R;
+  \import { @Refinement[] \as R };
   \definition bare: \Pow A := { x: A \where P x };
-  \definition refined: R.Checked (\Pow A) := R.refine (\Pow A) bare;
-  \definition nested: R.Checked (R.Checked (\Pow A)) :=
-    R.refine (R.Checked (\Pow A)) refined;
+  \definition refined: @R.Checked (\Pow A) := @R.refine (\Pow A) bare;
+  \definition nested: @R.Checked (@R.Checked (\Pow A)) :=
+    @R.refine (@R.Checked (\Pow A)) refined;
 
   \definition direct[x: A]: P x -> \In[A] nested x := \fun (h: _) => h;
   \definition reverse[x: A]: \In[A] nested x -> P x := \fun (h: _) => h;
   \definition annotated[x: A]: P x -> \In[A] (nested \of \Pow A) x :=
     \fun (h: _) => h;
-  \definition opaque[x: A]: \In[A] S x -> \In[A] (R.refine (\Pow A) S) x :=
+  \definition opaque[x: A]: \In[A] S x -> \In[A] (@R.refine (\Pow A) S) x :=
     \fun (h: _) => h;
 
   \definition retain: \forall (x: \Cast[A] bare) -> \In[A] nested x :=
@@ -340,7 +340,7 @@ expect = "accept"
 }
 
 \module RefinedSteps {
-  \import \root.Refinement[] \as R;
+  \import { @Refinement[] \as R };
   \inductive Unit: \Set := | unit: Unit;
   \definition Step: \Set := \RunStep[Unit, Unit];
   \definition select: Step -> Unit :=
@@ -348,8 +348,8 @@ expect = "accept"
       | \continue next: next
       | \finish output: output
     };
-  \definition next: R.Checked Step := R.refine Step (\continue[Unit, Unit](Unit::unit));
-  \definition done: R.Checked Step := R.refine Step (\finish[Unit, Unit](Unit::unit));
+  \definition next: @R.Checked Step := @R.refine Step (\continue[Unit, Unit](Unit::unit));
+  \definition done: @R.Checked Step := @R.refine Step (\finish[Unit, Unit](Unit::unit));
   \definition selectNext: select next = Unit::unit := \refl(Unit::unit);
   \definition selectDone: select done = Unit::unit := \refl(Unit::unit);
 
@@ -368,14 +368,14 @@ expect = "accept"
 }
 
 \module RefinedBoxes {
-  \import \root.Refinement[] \as R;
+  \import { @Refinement[] \as R };
   \inductive Bit: \VType := | zero: Bit | one: Bit;
   \definition identity: \Box[Bit ~> \F(Bit)] :=
     \box[_](\cfun (x: Bit) => \return x);
   \definition input: \Box[\F(Bit)] := \box[_](\return Bit::one);
-  \definition checkedIdentity: R.Checked (\Box[Bit ~> \F(Bit)]) :=
-    R.refine (\Box[Bit ~> \F(Bit)]) identity;
-  \definition checkedInput: R.Checked (\Box[\F(Bit)]) := R.refine (\Box[\F(Bit)]) input;
+  \definition checkedIdentity: @R.Checked (\Box[Bit ~> \F(Bit)]) :=
+    @R.refine (\Box[Bit ~> \F(Bit)]) identity;
+  \definition checkedInput: @R.Checked (\Box[\F(Bit)]) := @R.refine (\Box[\F(Bit)]) input;
   \definition squash: \squash[\F(Bit)](checkedInput) = Bit^::one := \refl(Bit^::one);
   \definition apply: \squash[_](\boxapp(
     checkedIdentity \of \Box[Bit ~> \F(Bit)], checkedInput)) = Bit^::one :=

@@ -1,6 +1,6 @@
 # Checked package and editing units
 
-The implementation starts at published checker main `1e7d958d2c199307cb9850bcf1f39b17042cd973`. Package builds and module editing sessions both call `PackageChecker::check_reachable`. The resolver may demand source outside the initial syntactic dependency estimate. The checker runs every step newly emitted by resolution, including enclosing parameters and declarations demanded through imports and macro expansion.
+This report describes the checked-unit implementation released in v0.1.4. Its starting point was checker main `1e7d958d2c199307cb9850bcf1f39b17042cd973`. Package builds and module editing sessions both call `PackageChecker::check_reachable`. The resolver may demand source outside the initial syntactic dependency estimate. The checker runs every step newly emitted by resolution, including enclosing parameters and declarations demanded through imports and macro expansion.
 
 ## Trust boundary
 
@@ -12,7 +12,7 @@ The resolver object holds source and binding identities and the environment obje
 
 ## Reproduction
 
-Build release CLIs in isolated worktrees of published main and this branch. Use Python 3 and Linux to run the paired workload. The project directory must be dedicated to this fixture. The results directory must be new.
+For the historical measurements below, use the harness and fixture from the v0.1.4 tag and build release CLIs at the two revisions listed under Measurements. The current synthetic generator uses ordered imports. Both CLIs passed to the current harness must accept that syntax. Use Python 3 and Linux to run the paired workload. The project directory must be dedicated to this fixture. The results directory must be new.
 
 ```sh
 python benchmarks/cache/typed_units/compare.py BASELINE_CLI CANDIDATE_CLI PROJECT RESULTS

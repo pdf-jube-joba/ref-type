@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub const TYPED_CACHE_DIRECTORY: &str = "typed-units-v2";
+pub const TYPED_CACHE_DIRECTORY: &str = "typed-units-v3";
 pub const DEFAULT_CACHE_BUDGET: u64 = u64::MAX;
 const MAX_SCOPE_BASES: usize = 4;
 const MAX_DICTIONARY_BYTES: usize = 8 * 1024 * 1024;

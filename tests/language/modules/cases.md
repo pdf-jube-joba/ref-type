@@ -15,9 +15,11 @@ expect = "reject"
   \inductive Token: \Set := | token: Token;
 }
 \module Consumer(A, B: \Set) {
-  \import \root.Source[A := A] \as Left;
-  \import \root.Source[A := B] \as Right;
-  \definition invalid: Right.Token := Left.Token::token;
+  \import {
+    @Source[A := A] \as Left,
+    @Source[A := B] \as Right,
+  };
+  \definition invalid: @Right.Token := @Left.Token::token;
 }
 ```
 
@@ -39,9 +41,11 @@ expect = "reject"
   \inductive Token: \Set := | token: Token;
 }
 \module Consumer {
-  \import \root.First[] \as Left;
-  \import \root.Second[] \as Right;
-  \definition invalid: Right.Token := Left.Token::token;
+  \import {
+    @First[] \as Left,
+    @Second[] \as Right,
+  };
+  \definition invalid: @Right.Token := @Left.Token::token;
 }
 ```
 
@@ -97,11 +101,11 @@ expect = "accept"
 \module Test2(
   A: \Set,
 ){
+  \import { @Test1[] \as T };
   \definition a1: \Set := (\fun (X: \Set) => X) A;
-  \import \root.Test1[] \as T;
-  \definition i2: \forall (X: \Set) -> \Set := T.i;
+  \definition i2: \forall (X: \Set) -> \Set := @T.i;
   \definition a2: \Set := i2 A;
-  \definition a3: \Set := T.i A;
+  \definition a3: \Set := @T.i A;
 }
 ```
 
@@ -124,12 +128,12 @@ expect = "accept"
 \module Test2(
   A: \Set,
 ){
+  \import { @Test1[] \as T };
   \definition a1: \Set := (\fun (X: \Set) => X) A;
-  \import \root.Test1[] \as T;
-  \definition i2: T.ity := T.i;
-  \definition i3: \forall (X: \Set) -> \Set := T.i;
+  \definition i2: @T.ity := @T.i;
+  \definition i3: \forall (X: \Set) -> \Set := @T.i;
   \definition a2: \Set := i3 A;
-  \definition a3: \Set := T.i A;
+  \definition a3: \Set := @T.i A;
 }
 ```
 
@@ -154,32 +158,32 @@ expect = "accept"
 }
 
 \module Parent(A: \Set, value: A) {
-  \import \root.Source[A := A, value := value] \as Shared;
+  \import { @Source[A := A, value := value] \as Shared };
 
   \module Child {
-    /* The parent's import alias is in scope for ordinary name resolution. */
-    \definition direct: A := Shared.get;
-
-    /* It can also be used as the base of another module import. */
-    \import Shared.Nested[] \as Nested;
-    \definition nested: A := Nested.get;
-
-    /* Imported macro lookup follows the same parent scope. */
-    \use Shared.get_macro;
+    \import { @Shared.Nested[] \as Nested };
+    \use { @Shared.get_macro };
+    \definition direct: A := @Shared.get;
+    \definition nested: A := @Nested.get;
     \definition from_macro: A := get_macro!{};
   }
 }
 
-\module Consumer {
+\module ConsumerTypes {
   \inductive Unit: \Set :=
   | unit: Unit
   ;
-
-  \import \root.Parent[A := Unit, value := Unit::unit] \as Parent;
-  \import Parent.Child[] \as Child;
-  \definition direct: Unit := Child.direct;
-  \definition nested: Unit := Child.nested;
-  \definition from_macro: Unit := Child.from_macro;
+}
+\module Consumer {
+  \import {
+    @ConsumerTypes[] \as Inputs,
+    @Parent[A := @Inputs.Unit, value := @Inputs.Unit::unit] \as Parent,
+    @Parent.Child[] \as Child,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition direct: Unit := @Child.direct;
+  \definition nested: Unit := @Child.nested;
+  \definition from_macro: Unit := @Child.from_macro;
 }
 ```
 
@@ -201,15 +205,15 @@ expect = "accept"
 }
 
 \module ProgramConsumer {
-  \import \root.ProgramSource[] \as Source;
+  \import { @ProgramSource[] \as Source };
   \inductive Unit: \VType :=
   | unit: Unit
   ;
-  \definition boxed: Source.Box[Unit] := Source.Box[Unit]::box Unit::unit;
-  \definition package: \Box[\F(Source.Box[Unit])] :=
+  \definition boxed: @Source.Box[Unit] := @Source.Box[Unit]::box Unit::unit;
+  \definition package: \Box[\F(@Source.Box[Unit])] :=
     \box[_](\return(boxed));
   \normalize \squash[_](package);
-  \infer Source.Box^[Unit^]::box Unit^::unit;
+  \infer @Source.Box^[Unit^]::box Unit^::unit;
 }
 ```
 
@@ -233,9 +237,9 @@ expect = "accept"
 }
 
 \module StructureConsumer(B: \Set, b: B) {
-  \import \root.StructureSource[A := B, a := b] \as Source;
-  \check Source.Box::get Source.boxed: B;
-  \check Source.Box::value Source.boxed: B;
+  \import { @StructureSource[A := B, a := b] \as Source };
+  \check @Source.Box::get @Source.boxed: B;
+  \check @Source.Box::value @Source.boxed: B;
 }
 ```
 
@@ -257,19 +261,20 @@ expect = "accept"
   \definition Carrier: \Set := A;
 }
 \module Outer(A: \Set, a: A) {
-  \import \root.Source[A := A, a := a, proof := \refl(a)] \as S;
-  \definition Box: \Set := S.Box;
-  \definition boxed: Box := S.boxed;
+  \import { @Source[A := A, a := a, proof := \refl(a)] \as S };
+  \definition Box: \Set := @S.Box;
+  \definition boxed: Box := @S.boxed;
 }
 \module Consumer(B: \Set, b: B) {
-  \definition alias: B := (\fun (x: B) => x) b;
-  \import \root.Source[A := B, a := b, proof := \refl(b)] \as Left;
-  \import \root.Source[A := B, a := alias, proof := \refl(alias)] \as Right;
-  \import \root.Outer[A := B, a := b] \as Nested;
-  \definition same: Right.Box := Left.boxed;
-  \definition through_outer: Nested.Box := Right.boxed;
-  \definition from_outer: Left.Box := Nested.boxed;
-  \definition carrier: Right.Carrier := b;
+  \import {
+    @Source[A := B, a := b, proof := \refl(b)] \as Left,
+    @Source[A := B, a := (\fun (x: B) => x) b, proof := \refl(b)] \as Right,
+    @Outer[A := B, a := b] \as Nested,
+  };
+  \definition same: @Right.Box := @Left.boxed;
+  \definition through_outer: @Nested.Box := @Right.boxed;
+  \definition from_outer: @Left.Box := @Nested.boxed;
+  \definition carrier: @Right.Carrier := b;
 }
 ```
 
@@ -325,21 +330,23 @@ expect = "accept"
   \structure Model := { index: Nat^, };
 }
 \module Library(n: Nat^) {
+  \import { @Models[n := n] \as Source };
   \definition dimension: Nat^ := n;
-  \import \root.Repro[].Models[n := dimension] \as Source;
-  \module Between(M: Source.Model) {
+  \module Between(M: @Source.Model) {
     \module Level {
       \definition answer: Nat^ := M.index;
     }
   }
 }
 \module Caller(n: Nat^) {
-  \import \root.Repro[].Library[n := n] \as Lib;
-  \import \root.Repro[].Models[n := Lib.dimension] \as Source;
-  \module Between(M: Source.Model) {
+  \import {
+    @Library[n := n] \as Lib,
+    @Models[n := @Lib.dimension] \as Source,
+  };
+  \module Between(M: @Source.Model) {
     \module Level {
-      \import Lib.Between[M := M].Level[] \as Value;
-      \definition answer: Nat^ := Value.answer;
+      \import { @Lib.Between[M := M].Level[] \as Value };
+      \definition answer: Nat^ := @Value.answer;
     }
   }
 }

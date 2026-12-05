@@ -99,8 +99,8 @@ member = {path = 'member'}
 
 ```ref file=src/root.ref
 \module Main {
-  \import member.Core[] \as M;
-  \definition P: \Prop := M.P;
+  \import { member.Core[] \as M };
+  \definition P: \Prop := @M.P;
 }
 ```
 

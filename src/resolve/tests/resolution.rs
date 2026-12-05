@@ -9,9 +9,8 @@ fn child_selection_specializes_only_the_selected_route() {
         r"
         \module Generic(A: \Set) {{ {children} }}
         \module Use {{
-            \import \root.Generic[A := \Set] \as G;
-            \import G.Child42[] \as C;
-            \definition result: \Set := C.value;
+            \import {{ @Generic[A := \Set] \as G, @G.Child42[] \as C }};
+            \definition result: \Set := @C.value;
         }}
     "
     );

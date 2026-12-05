@@ -203,7 +203,7 @@ extend_enum!(ModuleItem {
     ChildModule { module },
     MathMacro { name, before, after },
     UserMacro { name, before, after },
-    UseMacro { path, macro_name, name },
+    UseMacro { import_name, macro_name, name },
     Eval { exp },
     Normalize { exp },
     ValueTypeCheck { ty },
@@ -211,6 +211,10 @@ extend_enum!(ModuleItem {
     Infer { exp },
 } special {
     ModuleItem::Import { path, import_name } => hir::ModuleItem::Import {
+        unavailable_package: match &path {
+            ModuleInstantiatePath::Package { declared: false, package, .. } => Some(extend(package.clone())),
+            _ => None,
+        },
         path: extend(path), import_name: extend(import_name), checks: Vec::new(),
     }
 });
@@ -220,11 +224,27 @@ extend_struct!(AssociatedOwner {
     parameters
 });
 
-extend_enum!(ModuleInstantiatePath {
-    FromCurrent { back_parent, calls },
-    FromRoot { calls },
-    FromImport { import_name, calls },
-});
+impl Extend for ModuleInstantiatePath {
+    type Output = hir::ModuleInstantiatePath;
+    fn extend(self) -> Self::Output {
+        match self {
+            Self::Visible { calls } => hir::ModuleInstantiatePath::FromCurrent {
+                back_parent: 0,
+                calls: extend(calls),
+            },
+            Self::Package { package, calls, .. } => {
+                let qualified = std::iter::once((extend(package), Vec::new()))
+                    .chain(calls.into_iter().map(extend))
+                    .collect();
+                hir::ModuleInstantiatePath::FromRoot { calls: qualified }
+            }
+            Self::Alias { import_name, calls } => hir::ModuleInstantiatePath::FromImport {
+                import_name: extend(import_name),
+                calls: extend(calls),
+            },
+        }
+    }
+}
 
 extend_enum!(MacroExp {
     RawExp(value0),
@@ -304,7 +324,6 @@ extend_enum!(Bind {
 extend_enum!(LocalAccess {
     Current { span, access },
     Named { span, access, child },
-    Instantiated { span, path, child },
 });
 
 extend_enum!(SExp {

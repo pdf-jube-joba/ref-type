@@ -106,6 +106,19 @@ name = "ReservedMacroToken"
 \math-macro invalid($left, \:, $right) := $left;
 ```
 
+## The module reference marker is reserved
+
+```toml case
+id = "reserved-module-reference-macro-token"
+scope = "module"
+expect = "reject"
+name = "ReservedModuleReference"
+```
+
+```ref
+\math-macro invalid($left, \@, $right) := $left;
+```
+
 ## Rest must be last
 
 Another capture follows a rest capture.

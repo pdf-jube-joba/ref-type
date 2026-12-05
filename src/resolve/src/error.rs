@@ -9,6 +9,9 @@ pub enum Error {
     MissingStructureField {
         name: String,
     },
+    UndeclaredDependency {
+        name: String,
+    },
     UnknownImport {
         name: String,
     },
@@ -93,6 +96,11 @@ pub enum Error {
         expected_count: usize,
         actual_count: usize,
     },
+    ModuleArgumentListMismatch {
+        module: String,
+        expected: std::sync::Arc<[String]>,
+        actual: std::sync::Arc<[String]>,
+    },
     UnknownStructureField {
         name: String,
     },
@@ -101,6 +109,7 @@ pub enum Error {
     artifact::Relocate, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize,
 )]
 pub enum Invalid {
+    LateModuleOpening,
     NoVisibleMathMacro,
     ExternalModuleWasNotLoaded,
     RestCaptureMustBeTheLastElementOfItsPatternSequence,
@@ -131,6 +140,9 @@ pub enum Invalid {
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LateModuleOpening => {
+                f.write_str("imports and macro uses must precede the module body")
+            }
             Self::NoVisibleMathMacro => {
                 f.write_str("No visible math macro matches the complete token sequence")
             }
@@ -207,6 +219,9 @@ impl std::fmt::Display for Error {
                 write!(f, "duplicate structure field: {}", name)
             }
             Self::MissingStructureField { name } => write!(f, "missing structure field: {}", name),
+            Self::UndeclaredDependency { name } => {
+                write!(f, "undeclared package dependency {name}")
+            }
             Self::UnknownImport { name } => write!(f, "Module import '{}' was not found", name),
             Self::UnknownName { name } => write!(f, "Name '{}' was not found in its scope", name),
             Self::UnknownImportedMacro { module, name } => {
@@ -304,6 +319,16 @@ impl std::fmt::Display for Error {
                 "structure argument count mismatch: expected {}, got {}",
                 expected_count, actual_count
             ),
+            Self::ModuleArgumentListMismatch {
+                module,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "module {module} expects arguments [{}], got [{}]",
+                expected.join(", "),
+                actual.join(", "),
+            ),
             Self::UnknownStructureField { name } => write!(f, "unknown structure field: {}", name),
         }
     }
@@ -342,6 +367,9 @@ impl diagnostics::DiagnosticError for Error {
             }
             Self::MissingStructureField { name } => {
                 Data::new("resolve.MissingStructureField").with("name", name.clone())
+            }
+            Self::UndeclaredDependency { name } => {
+                Data::new("resolve.UndeclaredDependency").with("name", name.clone())
             }
             Self::UnknownImport { name } => {
                 Data::new("resolve.UnknownImport").with("name", name.clone())
@@ -440,6 +468,20 @@ impl diagnostics::DiagnosticError for Error {
             } => Data::new("resolve.StructureArgumentCountMismatch")
                 .with("expected_count", *expected_count)
                 .with("actual_count", *actual_count),
+            Self::ModuleArgumentListMismatch {
+                module,
+                expected,
+                actual,
+            } => Data::new("resolve.ModuleArgumentListMismatch")
+                .with("module", module.clone())
+                .with(
+                    "expected",
+                    diagnostics::Value::List(expected.iter().cloned().map(Into::into).collect()),
+                )
+                .with(
+                    "actual",
+                    diagnostics::Value::List(actual.iter().cloned().map(Into::into).collect()),
+                ),
             Self::UnknownStructureField { name } => {
                 Data::new("resolve.UnknownStructureField").with("name", name.clone())
             }

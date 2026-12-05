@@ -27,6 +27,11 @@ impl std::fmt::Display for Diagnostic {
 }
 impl std::error::Error for Diagnostic {}
 
+enum ImportContext<'a> {
+    Opening,
+    Specialization(&'a [LocalScope]),
+}
+
 type DeclarationKind = &'static str;
 
 /// A frontend declaration whose signature need not denote a kernel type.
@@ -99,6 +104,7 @@ pub struct Project {
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Clone, Default)]
 struct Scope {
+    declaration_index: usize,
     compiled: bool,
     closed: bool,
     parent: Option<ModuleId>,
@@ -137,6 +143,7 @@ impl Scope {
             return self.clone();
         }
         Self {
+            declaration_index: self.declaration_index,
             compiled: true,
             closed: self.closed,
             parent: self.parent,
@@ -151,7 +158,7 @@ impl Scope {
 
 #[path = "macro_scopes.rs"]
 mod macro_scopes;
-use macro_scopes::{MacroWork, work_macro_names};
+use macro_scopes::MacroWork;
 
 #[path = "structures.rs"]
 mod structures;
@@ -198,6 +205,7 @@ struct Resolver {
     module_parameters: FxHashMap<ModuleId, Vec<RightBind>>,
     #[serde(with = "scope_checkpoint")]
     scopes: Vec<Scope>,
+    root_order: Vec<ModuleId>,
     input: FxHashMap<ModuleId, Module>,
     deferred: FxHashMap<ModuleId, DeferredSyntax>,
     output: FxHashMap<ModuleId, Module>,
@@ -233,7 +241,6 @@ struct Resolver {
     dependency_stack: Vec<(ModuleId, usize)>,
     selected_modules: BTreeSet<(ModuleId, ModuleId)>,
     declaration_counts: FxHashMap<ModuleId, usize>,
-    pending_macro_import: Option<ModuleItem>,
     child_term_scopes: FxHashMap<ModuleId, TermScope>,
 }
 
@@ -671,6 +678,9 @@ impl Resolver {
     fn reserve(&mut self, parent: ModuleId, module: &mut Module) {
         let _cost = timing::costs::Scope::enter("resolve.reserve");
         module.id = ModuleId(self.scopes.len() as u32);
+        if parent == ModuleId(0) {
+            self.root_order.push(module.id);
+        }
         self.assign_binding(&mut module.name);
         let occurrence = self
             .occurrences
@@ -828,23 +838,37 @@ impl Resolver {
         });
         result
     }
-    fn find_name(
+    fn lexical_lookup<T>(
         &self,
         mut module: ModuleId,
-        name: &str,
         inherit: bool,
-    ) -> Option<(ModuleId, BindingId)> {
-        let spelling = name.trim_end_matches('^');
+        mut lookup: impl FnMut(ModuleId, &Scope, Option<&TermScope>) -> Option<T>,
+    ) -> Option<T> {
+        let mut at_declaration = None;
         loop {
             let scope = &self.scopes[module.0 as usize];
-            if let Some(&id) = scope.names.get(spelling) {
-                return Some((module, id));
+            if let Some(value) = lookup(module, scope, at_declaration) {
+                return Some(value);
             }
             if !inherit {
                 return None;
             }
+            at_declaration = self.child_term_scopes.get(&module);
             module = scope.parent?;
         }
+    }
+
+    fn find_name(
+        &self,
+        module: ModuleId,
+        name: &str,
+        inherit: bool,
+    ) -> Option<(ModuleId, BindingId)> {
+        let spelling = name.trim_end_matches('^');
+        self.lexical_lookup(module, inherit, |owner, scope, snapshot| {
+            let names = snapshot.map_or(&scope.names, |s| &s.names);
+            names.get(spelling).map(|&id| (owner, id))
+        })
     }
 
     fn reference_path(&self, module: ModuleId) -> Arc<Vec<String>> {
@@ -906,7 +930,7 @@ impl Resolver {
                         },
                         SourceSpan {
                             start: span.start,
-                            end: span.start + access.as_str().len(),
+                            end: (span.start + 1 + access.as_str().len()).min(span.end),
                         },
                     )
                 })?,
@@ -944,15 +968,26 @@ impl Resolver {
             name_span,
         ))
     }
-    fn import(&self, mut module: ModuleId, name: &str) -> Option<ModuleId> {
-        loop {
-            let scope = &self.scopes[module.0 as usize];
-            if let Some(target) = scope.imports.get(name) {
-                return Some(*target);
-            }
-            module = scope.parent?;
-        }
+    fn imported_binding(
+        &self,
+        module: ModuleId,
+        name: &str,
+    ) -> Option<(ModuleId, Option<BindingId>)> {
+        self.lexical_lookup(module, true, |_, scope, snapshot| {
+            let (imports, bindings) = snapshot.map_or((&scope.imports, &scope.import_ids), |s| {
+                (&s.imports, &s.import_ids)
+            });
+            imports
+                .get(name)
+                .map(|&target| (target, bindings.get(name).copied()))
+        })
     }
+
+    fn import(&self, module: ModuleId, name: &str) -> Option<ModuleId> {
+        self.imported_binding(module, name)
+            .map(|(target, _)| target)
+    }
+
     fn publish(&mut self, name: &mut Identifier) {
         let spelling = name.0.clone();
         let id = self.binding(name);
@@ -1007,20 +1042,6 @@ impl Resolver {
                 return Ok(());
             }
         }
-        let parent_terms = parent.and_then(|parent| {
-            self.child_term_scopes.remove(&id).map(|snapshot| {
-                let scope = &mut self.scopes[parent.0 as usize];
-                let saved = (
-                    scope.names.clone(),
-                    scope.imports.clone(),
-                    scope.import_ids.clone(),
-                );
-                scope.names = snapshot.names;
-                scope.imports = snapshot.imports;
-                scope.import_ids = snapshot.import_ids;
-                (parent, saved)
-            })
-        });
         self.states.insert(id, 1);
         let previous = self.current;
         let location = self.location.clone();
@@ -1055,6 +1076,28 @@ impl Resolver {
                 crate::error::Invalid::ExternalModuleWasNotLoaded,
             )));
         };
+        let mut opening = 0;
+        for (index, item) in items.iter().enumerate() {
+            let phase = match item {
+                ModuleItem::Import { .. } => 0,
+                ModuleItem::UseMacro { .. } => 1,
+                _ => 2,
+            };
+            if phase < opening {
+                self.location = module.source.as_ref().map(|source| SourceLocation {
+                    source: source.clone(),
+                    span: module
+                        .declaration_spans
+                        .get(index)
+                        .copied()
+                        .unwrap_or(module.span),
+                });
+                return Err(self.error(crate::error::Error::Invalid(
+                    crate::error::Invalid::LateModuleOpening,
+                )));
+            }
+            opening = phase;
+        }
         let has_macro_items =
             self.collect_macro_scope(id, items, &module.declaration_spans, module.source.clone())?;
         let replay_predecessors = has_macro_items || !self.dependency_stack.is_empty();
@@ -1078,12 +1121,6 @@ impl Resolver {
         self.states.insert(id, 2);
         self.current = previous;
         self.location = location;
-        if let Some((parent, (names, imports, import_ids))) = parent_terms {
-            let scope = &mut self.scopes[parent.0 as usize];
-            scope.names = names;
-            scope.imports = imports;
-            scope.import_ids = import_ids;
-        }
         Ok(())
     }
     fn item(&mut self, item: &mut ModuleItem) -> Result<(), Diagnostic> {
@@ -1174,6 +1211,11 @@ impl Resolver {
                 }
             }
             ModuleItem::ChildModule { module } => {
+                if let Some(&(owner, index)) = self.dependency_stack.last()
+                    && owner == self.current
+                {
+                    self.scopes[module.id.0 as usize].declaration_index = index;
+                }
                 self.child_term_scopes
                     .insert(module.id, self.scopes[self.current.0 as usize].terms());
             }
@@ -1181,7 +1223,15 @@ impl Resolver {
                 path,
                 import_name,
                 checks,
-            } => self.resolve_import(path, import_name, checks)?,
+                unavailable_package,
+            } => {
+                if let Some(package) = unavailable_package {
+                    return Err(self.error(crate::error::Error::UndeclaredDependency {
+                        name: package.0.clone(),
+                    }));
+                }
+                self.resolve_import(path, import_name, checks)?;
+            }
             ModuleItem::MathMacro {
                 name,
                 before,
@@ -1193,27 +1243,17 @@ impl Resolver {
                 after,
             } => self.register_macro(name, MacroKind::Named, before, after)?,
             ModuleItem::UseMacro {
-                path,
+                import_name,
                 macro_name,
                 name,
             } => {
-                let mut internal = Identifier(format!("<macro-use:{}>", self.next_binding));
-                let mut checks = Vec::new();
-                let alias = if let ModuleInstantiatePath::FromImport { import_name, calls } = path {
-                    if calls.is_empty() {
-                        self.import(self.current, import_name.as_str())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let target = if let Some(target) = alias {
-                    target
-                } else {
-                    self.resolve_import(path, &mut internal, &mut checks)?;
-                    self.imports[&internal.1.unwrap()].target
-                };
+                let target = self
+                    .import(self.current, import_name.as_str())
+                    .ok_or_else(|| {
+                        self.error(crate::error::Error::UnknownImport {
+                            name: import_name.0.clone(),
+                        })
+                    })?;
                 let mut definition = self.scopes[target.0 as usize]
                     .macros
                     .iter()
@@ -1222,7 +1262,7 @@ impl Resolver {
                     .cloned()
                     .ok_or_else(|| {
                         self.error(crate::error::Error::UnknownImportedMacro {
-                            module: internal.0.clone(),
+                            module: import_name.0.clone(),
                             name: macro_name.0.clone(),
                         })
                     })?;
@@ -1238,12 +1278,6 @@ impl Resolver {
                         .unwrap_or(0),
                 );
                 self.scopes[self.current.0 as usize].used.push(definition);
-                // Elaboration checks and instantiates this private import normally.
-                self.pending_macro_import = alias.is_none().then(|| ModuleItem::Import {
-                    path: path.clone(),
-                    import_name: internal,
-                    checks,
-                });
             }
             ModuleItem::Eval { exp }
             | ModuleItem::Normalize { exp }
@@ -1260,9 +1294,19 @@ impl Resolver {
         }
         Ok(())
     }
-    fn visible(&self, mut module: ModuleId) -> Vec<&MacroBinding> {
+    fn visible(&self, mut module: ModuleId) -> Vec<(usize, &MacroBinding)> {
+        let mut distance = 0;
         let mut result = Vec::new();
         let mut seen = HashSet::new();
+        let mut limit = self.dependency_stack.last().and_then(|&(owner, index)| {
+            (owner == module
+                && self
+                    .work
+                    .get(&owner)
+                    .and_then(|w| w.items.get(index))
+                    .is_some_and(|item| matches!(item, ModuleItem::Import { .. })))
+            .then_some(0)
+        });
         loop {
             let scope = &self.scopes[module.0 as usize];
             result.extend(
@@ -1270,9 +1314,13 @@ impl Resolver {
                     .macros
                     .iter()
                     .chain(&scope.used)
-                    .filter(|d| seen.insert(d.name.0.clone())),
+                    .filter(|d| limit.is_none_or(|position| d.declaration_order.1 < position))
+                    .filter(|d| seen.insert(d.name.0.clone()))
+                    .map(|d| (distance, d)),
             );
             let Some(parent) = scope.parent else { break };
+            limit = Some(scope.declaration_index);
+            distance += 1;
             module = parent;
         }
         result
@@ -1355,27 +1403,18 @@ impl Resolver {
         });
         result?;
         let mut result = Ok(());
-        let mut visible: HashSet<_> = self
-            .visible(self.current)
-            .iter()
-            .filter(|d| d.kind == MacroKind::Named)
-            .map(|d| d.name.0.clone())
-            .collect();
-        if let Some(work) = self.work.get(&self.current) {
-            visible.extend(work_macro_names(work));
-        }
         let definitions: HashMap<_, _> = self
             .visible(self.current)
             .into_iter()
-            .filter(|d| d.kind == MacroKind::Named)
-            .map(|d| (d.name.0.clone(), d.id))
+            .filter(|(_, d)| d.kind == MacroKind::Named)
+            .map(|(_, d)| (d.name.0.clone(), d.id))
             .collect();
         macros::walk_sexp_mut(template, &mut |node| {
             if let SExp::NamedMacro { name: nested, .. } = node {
                 nested.1 = definitions.get(nested.as_str()).map(|id| BindingId(id.0));
             }
             if let SExp::NamedMacro { name: nested, .. } = node
-                && !visible.contains(nested.as_str())
+                && !definitions.contains_key(nested.as_str())
                 && !(kind == MacroKind::Named && nested.as_str() == name.as_str())
             {
                 result = Err(self.error(crate::error::Error::MacroUnavailableInTemplate {
@@ -1453,7 +1492,7 @@ impl Resolver {
         depth: u16,
     ) -> Result<SExp, Diagnostic> {
         if depth >= macros::MAX_MACRO_EXPANSION_DEPTH {
-            let definition = self.visible(scope).into_iter().find(|d| {
+            let definition = self.visible(scope).into_iter().map(|(_, d)| d).find(|d| {
                 name.map_or(d.kind == MacroKind::Math, |name| {
                     d.name.as_str() == name.as_str()
                 })
@@ -1492,11 +1531,10 @@ impl Resolver {
         {
             return Ok(exp.clone());
         }
-        self.ensure_macro_bindings(scope, name)?;
         let mut candidates = self
             .visible(scope)
             .into_iter()
-            .filter(|d| {
+            .filter(|(_, d)| {
                 if let Some(name) = name {
                     d.kind == MacroKind::Named
                         && d.name.as_str() == name.as_str()
@@ -1505,18 +1543,18 @@ impl Resolver {
                     d.kind == MacroKind::Math
                 }
             })
-            .cloned()
+            .map(|(distance, d)| (distance, d.clone()))
             .collect::<Vec<_>>();
         if name.is_none() {
-            candidates.sort_by_key(|d| {
+            candidates.sort_by_key(|(distance, d)| {
                 (
                     macros::first_fixed_position(&d.pattern),
-                    self.macro_distance(scope, d),
+                    *distance,
                     d.declaration_order,
                 )
             });
         }
-        for mut definition in candidates {
+        for (_, mut definition) in candidates {
             self.record_macro_reference(&definition, name);
             self.prepare_macro_definition(scope, &mut definition)?;
             let mut captures = HashMap::new();
@@ -1535,11 +1573,6 @@ impl Resolver {
                 }));
             }
         }
-        if name.is_none()
-            && let Some((module, index)) = self.active_macro_use(scope)
-        {
-            return Err(self.macro_cycle(module, index));
-        }
         Err(self.error(name.map_or_else(
             || crate::error::Error::Invalid(crate::error::Invalid::NoVisibleMathMacro),
             |name| crate::error::Error::UnknownNamedMacro {
@@ -1553,7 +1586,126 @@ impl Resolver {
         name: &mut Identifier,
         checks: &mut Vec<(SExp, SExp)>,
     ) -> Result<(), Diagnostic> {
-        self.resolve_import_in_scope(path, name, checks, &[])
+        if self.scopes[self.current.0 as usize]
+            .imports
+            .contains_key(name.as_str())
+        {
+            return Err(self.error(crate::error::Error::DuplicateDeclaration {
+                name: name.0.clone(),
+            }));
+        }
+        if let ModuleInstantiatePath::FromCurrent { calls, back_parent } = path {
+            let first = &calls
+                .first()
+                .ok_or_else(|| {
+                    self.error(crate::error::Error::Invalid(
+                        crate::error::Invalid::UnresolvedModuleExpression,
+                    ))
+                })?
+                .0;
+            *back_parent = self
+                .visible_sibling_distance(first.as_str())
+                .ok_or_else(|| {
+                    self.error(crate::error::Error::UnknownChildModule {
+                        name: first.0.clone(),
+                    })
+                })?;
+        }
+        self.resolve_import_in_scope(path, name, checks, ImportContext::Opening)
+    }
+
+    fn visible_sibling_distance(&self, name: &str) -> Option<usize> {
+        let mut child = self.current;
+        for distance in 1.. {
+            let scope = &self.scopes[child.0 as usize];
+            let parent = scope.parent?;
+            if parent == ModuleId(0)
+                && self
+                    .input
+                    .get(&child)
+                    .is_some_and(|m| m.span == SourceSpan::default() && m.source.is_none())
+            {
+                return None;
+            }
+            if let Some(sibling) = self.scopes[parent.0 as usize].children.get(name) {
+                let earlier = if parent == ModuleId(0) {
+                    self.root_order
+                        .iter()
+                        .take_while(|&&id| id != child)
+                        .any(|id| id == sibling)
+                } else {
+                    self.scopes[sibling.0 as usize].declaration_index < scope.declaration_index
+                };
+                if earlier {
+                    return Some(distance);
+                }
+            }
+            child = parent;
+        }
+        None
+    }
+
+    fn validate_opening_argument(&self, expression: &SExp) -> Result<(), Diagnostic> {
+        let mut expression = expression.clone();
+        bindings::alpha_rename(
+            &mut expression,
+            bindings::Mode::Resolved(0),
+            &mut 0,
+            &mut Vec::new(),
+        );
+        let mut result = Ok(());
+        macros::walk_sexp_mut(&mut expression, &mut |node| {
+            if result.is_err() {
+                return;
+            }
+            let access = match node {
+                SExp::AccessPath { access, .. }
+                | SExp::ProgramValueReference { access }
+                | SExp::RecordTypeCtor { access, .. }
+                | SExp::IndCase { path: access, .. }
+                | SExp::ProgramCase { path: access, .. } => access,
+                _ => return,
+            };
+            let (name, span, owner, binding) = match access {
+                LocalAccess::Current { access, span } if access.1.is_none() => {
+                    let Some((owner, binding)) =
+                        self.find_name(self.current, access.as_str(), true)
+                    else {
+                        return;
+                    };
+                    (access, span, owner, binding)
+                }
+                LocalAccess::Resolved {
+                    access,
+                    span,
+                    module,
+                    ..
+                } if self.in_current_module_chain(*module) => {
+                    let Some(binding) = access.1 else {
+                        return;
+                    };
+                    (access, span, *module, binding)
+                }
+                _ => return,
+            };
+            if !self
+                .module_inputs
+                .get(&owner)
+                .is_some_and(|inputs| inputs.iter().any(|input| input.binding == binding))
+                && self
+                    .global_bindings
+                    .get(&binding)
+                    .is_none_or(|item| item.parameter.is_none())
+            {
+                result = Err(self.error_at(
+                    crate::error::Error::UnknownName {
+                        name: name.0.clone(),
+                    },
+                    *span,
+                ));
+            }
+        });
+        result
     }
 
     fn resolve_import_in_scope(
@@ -1561,9 +1713,13 @@ impl Resolver {
         path: &mut ModuleInstantiatePath,
         name: &mut Identifier,
         checks: &mut Vec<(SExp, SExp)>,
-        locals: &[LocalScope],
+        context: ImportContext<'_>,
     ) -> Result<(), Diagnostic> {
         let _cost = timing::costs::Scope::enter("resolve.import");
+        let locals = match context {
+            ImportContext::Opening => &[][..],
+            ImportContext::Specialization(locals) => locals,
+        };
         let (mut target, calls) = match path {
             ModuleInstantiatePath::FromModule { module, calls } => (*module, calls),
             ModuleInstantiatePath::FromRoot { calls } => (ModuleId(0), calls),
@@ -1579,29 +1735,15 @@ impl Resolver {
                 (base, calls)
             }
             ModuleInstantiatePath::FromImport { import_name, calls } => {
-                let mut scope = self.current;
-                loop {
-                    if let Some(id) = self.scopes[scope.0 as usize]
-                        .import_ids
-                        .get(import_name.as_str())
-                    {
-                        import_name.1 = Some(*id);
-                        break;
-                    }
-                    let Some(parent) = self.scopes[scope.0 as usize].parent else {
-                        break;
-                    };
-                    scope = parent;
-                }
-                (
-                    self.import(self.current, import_name.as_str())
-                        .ok_or_else(|| {
-                            self.error(crate::error::Error::UnknownImport {
-                                name: (import_name.as_str()).to_owned(),
-                            })
-                        })?,
-                    calls,
-                )
+                let (target, binding) = self
+                    .imported_binding(self.current, import_name.as_str())
+                    .ok_or_else(|| {
+                    self.error(crate::error::Error::UnknownImport {
+                        name: import_name.0.clone(),
+                    })
+                })?;
+                import_name.1 = binding;
+                (target, calls)
             }
         };
         let selection_source = target;
@@ -1613,6 +1755,9 @@ impl Resolver {
         for (child, arguments) in calls.iter_mut() {
             for (_, argument) in arguments.iter_mut() {
                 self.expand(argument)?;
+                if matches!(context, ImportContext::Opening) {
+                    self.validate_opening_argument(argument)?;
+                }
                 // Check the supplied expression before expanding definitions:
                 // their internal inference holes belong to their own bodies.
                 let mut has_meta = false;
@@ -1654,6 +1799,18 @@ impl Resolver {
             }
             child.1 = self.input.get(&target).and_then(|module| module.name.1);
             let inputs = self.module_inputs.get(&target).cloned().unwrap_or_default();
+            if matches!(context, ImportContext::Opening)
+                && !inputs
+                    .iter()
+                    .map(|input| input.name.as_str())
+                    .eq(arguments.iter().map(|(name, _)| name.as_str()))
+            {
+                return Err(self.error(crate::error::Error::ModuleArgumentListMismatch {
+                    module: child.0.clone(),
+                    expected: inputs.iter().map(|input| input.name.clone()).collect(),
+                    actual: arguments.iter().map(|(name, _)| name.0.clone()).collect(),
+                }));
+            }
             let mut argument_substitutions = substitutions.clone();
             for (name, argument) in arguments.iter() {
                 if let Some(id) = self.scopes[target.0 as usize].names.get(name.as_str()) {

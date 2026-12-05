@@ -23,7 +23,7 @@ impl Drop for Cache {
 }
 
 fn cache_files(cache: &Cache, category: &str) -> Vec<PathBuf> {
-    let mut pending = vec![cache.0.join("typed-units-v2").join(category)];
+    let mut pending = vec![cache.0.join("typed-units-v3").join(category)];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -49,7 +49,7 @@ fn project(name: &str) -> SourceSnapshot {
     );
     snapshot.insert(
         format!("/virtual/{name}/src/root.ref"),
-        r"\module Main { \import base.Core[] \as B; \definition p: \Prop := B.P; }",
+        r"\module Main { \import { base.Core[] \as B }; \definition p: \Prop := @B.P; }",
     );
     snapshot.insert("/virtual/base/ref.toml", "[package]\nname = 'base'\n");
     snapshot.insert(
@@ -87,7 +87,7 @@ fn workspace_checks_and_forces_all_members_while_reusing_external_dependencies()
     );
     snapshot.insert(
         "/virtual/other/src/root.ref",
-        r"\module Main { \import base.Core[] \as B; \definition p: \Prop := B.P; }",
+        r"\module Main { \import { base.Core[] \as B }; \definition p: \Prop := @B.P; }",
     );
     let mut workspace = SourceSnapshot::new("/virtual");
     for (path, source) in snapshot.files() {
@@ -172,18 +172,16 @@ fn resumable_project() -> SourceSnapshot {
         "/virtual/app/src/root.ref",
         r"
         \module First {
-            \import base.Core[] \as B;
-            \definition p: \Prop := B.P;
+            \import { base.Core[] \as B };
+            \definition p: \Prop := @B.P;
             \infer p;
             \module Child(A: \Set) { \definition id[x: A]: A := x; }
-            \definition q[x: B.Unit]: B.Unit := Child[A := B.Unit].id x;
+            \definition q[x: @B.Unit]: @B.Unit := x;
             \infer q;
         }
         \module Last {
-            \import \root.First[] \as F;
-            \import base.Core[] \as B;
-            \import F.Child[A := B.Unit] \as I;
-            \definition value: B.Unit := I.id B.Unit::unit;
+            \import { @First[] \as F, base.Core[] \as B, @F.Child[A := @B.Unit] \as I };
+            \definition value: @B.Unit := @I.id @B.Unit::unit;
             \infer value;
         }",
     )
@@ -279,7 +277,7 @@ fn resumed_package_still_checks_errors_after_the_checkpoint() {
         .source(root)
         .unwrap()
         .text
-        .replace(r"\infer value;", r"\definition bad: B.Unit := \Set;");
+        .replace(r"\infer value;", r"\definition bad: @B.Unit := \Set;");
     let snapshot = snapshot.with_file(root, source);
     interrupted(&cache, &snapshot, "app.First.Child");
     let mut resumed = Database::with_cache(&cache.0);
@@ -303,9 +301,8 @@ fn package_environment_survives_a_different_caller_and_added_modules() {
         r"
         \module Extra { \definition Q: \Prop := \forall (Q: \Prop) -> Q -> Q; }
         \module Main {
-            \import base.Core[] \as B;
-            \import base.Core[].Identity[A := B.Unit] \as I;
-            \definition value: B.Unit := I.id B.Unit::unit;
+            \import { base.Core[] \as B, base.Core[].Identity[A := @B.Unit] \as I };
+            \definition value: @B.Unit := @I.id @B.Unit::unit;
             \infer value;
         }",
     );
@@ -434,12 +431,11 @@ fn restored_package_keeps_macros_structures_reflection_and_source_locations() {
     );
     assert!(Database::with_cache(&cache.0).check(&snapshot).is_success());
     let source = r"\module Main {
-        \import base.Core[] \as B;
-        \import base.Core[].Values[A := B.Unit^, a := B.Unit^::unit] \as V;
-        \use V.chosen;
-        \check V.Box::value V.boxed: B.Unit^;
-        \definition law: chosen!{} = B.Unit^::unit := \refl(B.Unit^::unit);
-        \normalize \squash[_](B.computation);
+        \import { base.Core[] \as B, base.Core[].Values[A := @B.Unit^, a := @B.Unit^::unit] \as V };
+        \use { @V.chosen };
+        \check @V.Box::value @V.boxed: @B.Unit^;
+        \definition law: chosen!{} = @B.Unit^::unit := \refl(@B.Unit^::unit);
+        \normalize \squash[_](@B.computation);
     }";
     let edited = snapshot.with_file("/virtual/app/src/root.ref", source);
     let mut restored = Database::with_cache(&cache.0);
@@ -491,20 +487,19 @@ fn sibling_project() -> SourceSnapshot {
     );
     snapshot.insert(
         "/virtual/app/src/Shared.ref",
-        r"\import base.Core[] \as B;
+        r"\import { base.Core[] \as B };
           \inductive Two: \Set := | a: Two | b: Two;
           \module Pick(x: Two) { \macro chosen() := x; }
-          \definition shared: B.Unit := B.Unit::unit;",
+          \definition shared: @B.Unit := @B.Unit::unit;",
     );
     for (name, value) in [("Left", "a"), ("Right", "b")] {
         snapshot.insert(
             format!("/virtual/app/src/{name}.ref"),
             format!(
-                r"\import \root.Shared[] \as S;
-                \import S.Pick[x := S.Two::{value}] \as V;
-                \use V.chosen;
-                \definition law: chosen!{{}} = S.Two::{value} := \refl(S.Two::{value});
-                \definition id[x: S.Two]: S.Two := x;
+                r"\import {{ @Shared[] \as S, @S.Pick[x := @S.Two::{value}] \as V }};
+                \use {{ @V.chosen }};
+                \definition law: chosen!{{}} = @S.Two::{value} := \refl(@S.Two::{value});
+                \definition id[x: @S.Two]: @S.Two := x;
                 \infer id;"
             ),
         );
@@ -527,7 +522,7 @@ fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
                 .source(&path)
                 .unwrap()
                 .text
-                .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
+                .replace("id[x: @S.Two]: @S.Two := x", "id[q: @S.Two]: @S.Two := q"),
         );
         let mut resumed = Database::with_cache(&cache.0);
         let result = resumed.check(&edited);
@@ -552,8 +547,8 @@ fn edited_siblings_keep_specialized_captures_and_checked_dependency_types() {
         let broken = edited.with_file(
             &path,
             edited.source(&path).unwrap().text.replace(
-                &format!("Pick[x := S.Two::{old}]"),
-                &format!("Pick[x := S.Two::{new}]"),
+                &format!("Pick[x := @S.Two::{old}]"),
+                &format!("Pick[x := @S.Two::{new}]"),
             ),
         );
         let rejected = Database::with_cache(&cache.0).check(&broken);
@@ -573,7 +568,7 @@ fn interrupted_sibling_batch_resumes_after_the_shared_environment() {
             .source(&file)
             .unwrap()
             .text
-            .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q");
+            .replace("id[x: @S.Two]: @S.Two := x", "id[q: @S.Two]: @S.Two := q");
         snapshot.insert(file, edited);
     }
     interrupted(&cache, &snapshot, "app.Left");
@@ -595,7 +590,7 @@ fn composed_sibling_results_feed_a_new_consumer_and_respect_load_order() {
             .source(path)
             .unwrap()
             .text
-            .replace("id[x: S.Two]: S.Two := x", "id[q: S.Two]: S.Two := q"),
+            .replace("id[x: @S.Two]: @S.Two := x", "id[q: @S.Two]: @S.Two := q"),
     );
     assert_eq!(
         Database::with_cache(&cache.0).check(&edited),
@@ -611,7 +606,7 @@ fn composed_sibling_results_feed_a_new_consumer_and_respect_load_order() {
     );
     consumer.insert(
         "/virtual/client/src/root.ref",
-        r"\module Main { \import app.Right[] \as R; \infer R.law; }",
+        r"\module Main { \import { app.Right[] \as R }; \infer @R.law; }",
     );
     let actual = Database::with_cache(&cache.0).check(&consumer);
     assert!(actual.is_success(), "{actual:?}");
@@ -677,8 +672,8 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
     let edited = snapshot.with_file(
         file,
         source.replace(
-            "id[x: S.Two]: S.Two := x",
-            "id[argument: S.Two]: S.Two := argument",
+            "id[x: @S.Two]: @S.Two := x",
+            "id[argument: @S.Two]: @S.Two := argument",
         ),
     );
     let expected = check(&mut Database::new(), &edited, "Left");
@@ -695,7 +690,7 @@ fn focused_edits_save_results_after_restoring_the_exact_dependency_boundary() {
         check(&mut warm, &edited, "Right"),
         check(&mut Database::new(), &edited, "Right")
     );
-    let broken = snapshot.with_file(file, source.replace("x := S.Two::a", "x := S.Two::b"));
+    let broken = snapshot.with_file(file, source.replace("x := @S.Two::a", "x := @S.Two::b"));
     let rejected = check(&mut Database::with_cache(&cache.0), &broken, "Left");
     assert!(!rejected.is_success());
     assert_eq!(
@@ -720,12 +715,10 @@ fn checked_projection_restores_captures_and_rechecks_changed_macro() {
             \definition after: Two := first;
         }";
     snapshot.insert("/units/app/src/Library.ref", library);
-    let source = r"\import \root.Library[] \as L;
-        \import L.Outer[x := L.Two::a].Inner[y := L.Two::a] \as A;
-        \import L.Outer[x := L.Two::b].Inner[y := L.Two::a] \as B;
-        \use A.chosen \as left; \use B.chosen \as right;
-        \definition lawA: left!{} = L.Two::a := \refl(L.Two::a);
-        \definition lawB: right!{} = L.Two::b := \refl(L.Two::b);
+    let source = r"\import { @Library[] \as L, @L.Outer[x := @L.Two::a].Inner[y := @L.Two::a] \as A, @L.Outer[x := @L.Two::b].Inner[y := @L.Two::a] \as B };
+        \use { @A.chosen \as left, @B.chosen \as right };
+        \definition lawA: left!{} = @L.Two::a := \refl(@L.Two::a);
+        \definition lawB: right!{} = @L.Two::b := \refl(@L.Two::b);
         \infer lawB;";
     snapshot.insert("/units/app/src/Proof.ref", source);
     snapshot.insert(
@@ -810,9 +803,9 @@ fn expanded_editing_scope_restores_a_verified_subset() {
     );
     snapshot.insert(
         "/editing/app/src/First.ref",
-        r"\import \root.A[] \as A; \infer A.apply;",
+        r"\import { @A[] \as A }; \infer @A.apply;",
     );
-    snapshot.insert("/editing/app/src/Second.ref", r"\import \root.B[] \as B; \import \root.A[] \as A; \definition both[P: \Prop][p: P]: P := B.pass P (A.apply P p); \infer both;");
+    snapshot.insert("/editing/app/src/Second.ref", r"\import { @B[] \as B, @A[] \as A }; \definition both[P: \Prop][p: P]: P := @B.pass P (@A.apply P p); \infer both;");
     let run = |db: &mut Database, name: &str| db.module(&snapshot, &["app".into(), name.into()]);
     assert!(run(&mut Database::with_cache(&cache.0), "First").is_success());
     let mut warm = Database::with_cache(&cache.0);
@@ -862,7 +855,7 @@ fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
     let mut seed = Database::with_cache(&cache.0);
     let expected = seed.module(&source, &path);
     assert!(expected.is_success());
-    let store = ArtifactStore::new(cache.0.join("typed-units-v2"));
+    let store = ArtifactStore::new(cache.0.join("typed-units-v3"));
     let mut changed = 0;
     for path in cache_files(&cache, "artifacts") {
         let bytes = fs::read(path).unwrap();
@@ -955,4 +948,29 @@ fn named_package_builds_complete_artifacts_and_root_only_stays_partial() {
     assert_eq!(reopened.stats().checked_steps, 0);
     assert_eq!(reopened.stats().package_hits, 2);
     assert!(!reopened.check(&workspace).is_success());
+}
+
+#[test]
+fn undeclared_dependency_only_rejects_the_affected_scope() {
+    let source = project("app").with_file(
+        "/virtual/app/src/root.ref",
+        r"\module Good { \definition id[A: \Prop][a: A]: A := a; }
+          \module Spare { \import { missing.M[] \as unavailable }; }",
+    );
+    let cache = Cache::new();
+    for _ in 0..2 {
+        let mut db = Database::with_cache(&cache.0);
+        assert!(
+            db.module(&source, &["app".into(), "Good".into()])
+                .is_success()
+        );
+        let bad = db.module(&source, &["app".into(), "Spare".into()]);
+        assert!(!bad.is_success());
+        assert!(bad.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("undeclared package dependency missing")
+        }));
+        assert!(!db.check(&source).is_success());
+    }
 }

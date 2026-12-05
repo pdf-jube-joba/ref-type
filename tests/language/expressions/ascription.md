@@ -23,11 +23,17 @@ expect = "accept"
     \return x
   };
 }
-\module Use {
+\module UseTypes {
   \inductive Unit: \Set := | unit: Unit;
-  \import \root.Annotated[A := Unit, a := Unit::unit] \as M;
-  \definition value: Unit := M.value;
-  \definition equal: M.value = Unit::unit := \refl(Unit::unit);
+}
+\module Use {
+  \import {
+    @UseTypes[] \as Inputs,
+    @Annotated[A := @Inputs.Unit, a := @Inputs.Unit::unit] \as M,
+  };
+  \definition Unit: \Set := @Inputs.Unit;
+  \definition value: Unit := @M.value;
+  \definition equal: @M.value = Unit::unit := \refl(Unit::unit);
 }
 ```
 
@@ -55,11 +61,17 @@ expect = "accept"
   \check computation: \F A;
   \check a \of A: A;
 }
-\module ProgramUse {
+\module ProgramUseTypes {
   \inductive Unit: \VType := | unit: Unit;
-  \import \root.AnnotatedProgram[A := Unit, a := Unit::unit] \as M;
-  \definition value: Unit := M.value;
-  \definition computation: \F Unit := M.forced;
+}
+\module ProgramUse {
+  \import {
+    @ProgramUseTypes[] \as Inputs,
+    @AnnotatedProgram[A := @Inputs.Unit, a := @Inputs.Unit::unit] \as M,
+  };
+  \definition Unit: \VType := @Inputs.Unit;
+  \definition value: Unit := @M.value;
+  \definition computation: \F Unit := @M.forced;
 }
 ```
 

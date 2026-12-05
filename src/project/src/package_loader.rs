@@ -132,7 +132,7 @@ impl Loader {
         }
         self.names
             .insert(package.name.clone(), directory.to_path_buf());
-        let mut available = HashSet::from([package.name.clone()]);
+        let mut available = HashSet::new();
         let mut dependencies = Vec::new();
         let mut named_dependencies = Vec::new();
         for (dependency, path) in &package.dependencies {
@@ -153,7 +153,7 @@ impl Loader {
         let mut children =
             load_modules_in_scope(&source, provider, std::slice::from_ref(&package.name))?;
         for child in &mut children {
-            qualify_imports(child, &package.name, &available);
+            bind_dependencies(child, &available);
         }
         fn source_ids(module: &Module, sources: &mut std::collections::BTreeSet<PathBuf>) {
             for source in [&module.source, &module.header_source]
@@ -285,22 +285,22 @@ fn valid_name(name: &str) -> bool {
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-fn qualify_imports(module: &mut Module, package: &str, available: &HashSet<String>) {
-    use syntax::visit::ModulePaths;
-    module.visit_module_paths(&mut |path| {
-        let replacement = match path {
-            ModuleInstantiatePath::FromRoot { calls } => Some((package.to_owned(), calls.clone())),
-            ModuleInstantiatePath::FromImport { import_name, calls }
-                if available.contains(import_name.as_str()) =>
-            {
-                Some((import_name.0.clone(), calls.clone()))
+fn bind_dependencies(module: &mut Module, available: &HashSet<String>) {
+    if let ModuleBody::Inline(items) = &mut module.body {
+        for item in Arc::make_mut(items) {
+            match item {
+                ModuleItem::ChildModule { module } => bind_dependencies(module, available),
+                ModuleItem::Import {
+                    path:
+                        ModuleInstantiatePath::Package {
+                            package, declared, ..
+                        },
+                    ..
+                } => {
+                    *declared = available.contains(package.as_str());
+                }
+                _ => {}
             }
-            _ => None,
-        };
-        if let Some((name, calls)) = replacement {
-            let mut qualified = vec![(Identifier(name), Vec::new())];
-            qualified.extend(calls);
-            *path = ModuleInstantiatePath::FromRoot { calls: qualified };
         }
-    });
+    }
 }
