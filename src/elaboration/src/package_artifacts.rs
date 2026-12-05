@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type ArtifactOwner = [u8; 32];
 
-const ARTIFACT_VERSION: u32 = 7;
+const ARTIFACT_VERSION: u32 = 8;
 
 /// Source allocation ordinals have exact compact identities; structural values
 /// retain full SHA-256 labels. The variant separates the two identity domains.
@@ -409,7 +409,7 @@ impl PackageChecker {
         retain_catalog: bool,
         boundary: Option<&mut ArtifactBoundary>,
         sources: impl Fn(&SourceId) -> Option<Arc<SourceFile>>,
-        modules: impl Fn(&[String]) -> Option<Module>,
+        modules: impl Fn(&[String]) -> Option<(Module, Arc<syntax::opening::Opening>)>,
     ) -> artifact::Result<()> {
         let staged =
             if self.resolution.order().is_empty() && self.resolution.project().modules.is_empty() {
@@ -427,6 +427,7 @@ impl PackageChecker {
             retain_catalog,
         )?;
         staged
+            .resolution
             .attach_deferred(modules)
             .ok_or_else(|| Error("missing deferred source".into()))?;
         if let Some((boundary, origin)) = boundary.zip(origin) {

@@ -95,8 +95,7 @@ impl PackageExport {
 
     pub fn omit_deferred_bodies(&mut self) {
         for syntax in self.data.deferred.values_mut() {
-            syntax.0.body = syntax::syntax::ModuleBody::External;
-            syntax.0.declaration_spans.clear();
+            *syntax = None;
         }
     }
 
@@ -137,15 +136,6 @@ impl PackageExport {
 }
 
 impl Session {
-    pub fn resolved_source_paths(&self) -> impl Iterator<Item = Vec<String>> + '_ {
-        self.order().iter().map(|step| {
-            let module = match step {
-                CheckStep::Parameters(module) | CheckStep::Declaration { module, .. } => *module,
-            };
-            self.resolver.path(module)
-        })
-    }
-
     pub fn contains_package(&self, name: &str) -> bool {
         self.roots.iter().any(|module| module.name.as_str() == name)
     }
@@ -265,12 +255,6 @@ impl Session {
                 .iter()
                 .filter(|(id, _)| own_module(id))
                 .map(|(&id, value)| (id, *value))
-                .collect(),
-            child_term_scopes: r
-                .child_term_scopes
-                .iter()
-                .filter(|(id, _)| own_module(id))
-                .map(|(&id, value)| (id, value.clone()))
                 .collect(),
             structures: r
                 .structures
@@ -553,14 +537,6 @@ impl Session {
         {
             return Err(artifact::Error("foreign module table entry".into()));
         }
-        if package
-            .data
-            .child_term_scopes
-            .keys()
-            .any(|id| !own_module(id))
-        {
-            return Err(artifact::Error("foreign module table entry".into()));
-        }
         if package.data.structures.keys().any(|id| !own_binding(id)) {
             return Err(artifact::Error("foreign binding table entry".into()));
         }
@@ -662,7 +638,6 @@ impl Session {
         r.module_selections.extend(data.module_selections);
         r.deferred.extend(data.deferred);
         r.declaration_counts.extend(data.declaration_counts);
-        r.child_term_scopes.extend(data.child_term_scopes);
         r.structures.extend(data.structures);
         r.parameter_signatures.extend(data.parameter_signatures);
         r.front_definitions.extend(data.front_definitions);
@@ -677,8 +652,6 @@ impl Session {
         r.next_expression = ends[3];
         r.next_hygiene.set(ends[4]);
         r.reference_occurrences.get_mut().clear();
-        r.root_order
-            .extend(package.roots.iter().map(|root| root.id));
         self.roots.extend(package.roots);
         Ok(())
     }

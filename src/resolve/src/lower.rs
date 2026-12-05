@@ -112,18 +112,13 @@ macro_rules! extend_enum {
     };
 }
 
-impl Extend for Module {
-    type Output = hir::Module;
-    fn extend(self) -> Self::Output {
-        module_with_items(self, extend)
-    }
-}
-
 fn module_with_items(
     module: Module,
+    opening: hir::OpeningBoundary,
     lower_items: impl FnOnce(Arc<Vec<ModuleItem>>) -> Arc<Vec<hir::ModuleItem>>,
 ) -> hir::Module {
     hir::Module {
+        opening,
         id: hir::ModuleId::default(),
         name: extend(module.name),
         parameters: extend(module.parameters),
@@ -140,26 +135,28 @@ fn module_with_items(
     }
 }
 
-pub(crate) fn module(module: Module) -> hir::Module {
-    extend(module)
-}
-
-pub(crate) fn module_headers(module: &Module) -> hir::Module {
-    module_with_items(module.clone(), |items| {
-        items
+pub(crate) fn module_headers(module: &syntax::opening::ScopedModule<'_>) -> hir::Module {
+    let header = hir::OpeningBoundary {
+        position: module.opening.position,
+        ..Default::default()
+    };
+    module_with_items(module.source.clone(), header, |_| {
+        module
+            .children
             .iter()
-            .filter_map(|item| match item {
-                ModuleItem::ChildModule { module } => Some(hir::ModuleItem::ChildModule {
-                    module: Box::new(module_headers(module)),
-                }),
-                _ => None,
+            .map(|child| hir::ModuleItem::ChildModule {
+                module: Box::new(module_headers(child)),
             })
             .collect::<Vec<_>>()
             .into()
     })
 }
 
-pub(crate) fn deferred_module(module: Module, reserved: &hir::ModuleBody) -> hir::Module {
+pub(crate) fn deferred_module(
+    module: Module,
+    opening: &syntax::opening::Opening,
+    reserved: &hir::ModuleBody,
+) -> hir::Module {
     let mut children = match reserved {
         hir::ModuleBody::Inline(headers) => Some(
             headers
@@ -168,17 +165,24 @@ pub(crate) fn deferred_module(module: Module, reserved: &hir::ModuleBody) -> hir
         ),
         hir::ModuleBody::External => None,
     };
-    module_with_items(module, |items| {
+    let boundary = hir::OpeningBoundary {
+        position: opening.position,
+        imports_end: opening.imports.len(),
+        invalid_at: opening.invalid_at,
+    };
+    module_with_items(module, boundary, |items| {
         Arc::unwrap_or_clone(items)
             .into_iter()
-            .map(|mut item| {
-                if let ModuleItem::ChildModule { module } = &mut item {
-                    if let Some(children) = &mut children {
-                        return children.next().expect("reserved child header").clone();
-                    }
-                    module.body = ModuleBody::Inline(Default::default());
+            .enumerate()
+            .map(|(index, item)| {
+                if matches!(item, ModuleItem::ChildModule { .. }) {
+                    return children
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("reserved child header")
+                        .clone();
                 }
-                extend(item)
+                lower_item(item, index, opening)
             })
             .collect::<Vec<_>>()
             .into()
@@ -200,23 +204,17 @@ extend_enum!(ModuleItem {
     Inductive { type_name, parameters, indices, kind, constructors },
     Structure { name, kind, parameters, fields, field_spans },
     Record { type_name, parameters, kind, fields },
-    ChildModule { module },
     MathMacro { name, before, after },
     UserMacro { name, before, after },
-    UseMacro { import_name, macro_name, name },
     Eval { exp },
     Normalize { exp },
     ValueTypeCheck { ty },
     Check { exp, ty },
     Infer { exp },
 } special {
-    ModuleItem::Import { path, import_name } => hir::ModuleItem::Import {
-        unavailable_package: match &path {
-            ModuleInstantiatePath::Package { declared: false, package, .. } => Some(extend(package.clone())),
-            _ => None,
-        },
-        path: extend(path), import_name: extend(import_name), checks: Vec::new(),
-    }
+    ModuleItem::ChildModule { .. } => unreachable!("child has a reserved header"),
+    ModuleItem::UseMacro { .. } | ModuleItem::Import { .. } => unreachable!("opening import lowered with its lexical edge")
+
 });
 
 extend_struct!(AssociatedOwner {
@@ -224,25 +222,74 @@ extend_struct!(AssociatedOwner {
     parameters
 });
 
-impl Extend for ModuleInstantiatePath {
-    type Output = hir::ModuleInstantiatePath;
-    fn extend(self) -> Self::Output {
-        match self {
-            Self::Visible { calls } => hir::ModuleInstantiatePath::FromCurrent {
-                back_parent: 0,
-                calls: extend(calls),
-            },
-            Self::Package { package, calls, .. } => {
-                let qualified = std::iter::once((extend(package), Vec::new()))
-                    .chain(calls.into_iter().map(extend))
-                    .collect();
-                hir::ModuleInstantiatePath::FromRoot { calls: qualified }
-            }
-            Self::Alias { import_name, calls } => hir::ModuleInstantiatePath::FromImport {
-                import_name: extend(import_name),
-                calls: extend(calls),
-            },
+fn lower_item(
+    item: ModuleItem,
+    index: usize,
+    opening: &syntax::opening::Opening,
+) -> hir::ModuleItem {
+    if let ModuleItem::UseMacro {
+        import_name,
+        macro_name,
+        name,
+    } = item
+    {
+        let alias_depth = index
+            .checked_sub(opening.imports.len())
+            .and_then(|i| opening.uses.get(i)?.as_ref())
+            .map(|edge| edge.levels);
+        return hir::ModuleItem::UseMacro {
+            alias_depth,
+            import_name: extend(import_name),
+            macro_name: extend(macro_name),
+            name: extend(name),
+        };
+    }
+    let ModuleItem::Import { path, import_name } = item else {
+        return extend(item);
+    };
+    use syntax::opening::ImportOrigin;
+    let calls = match path {
+        ModuleInstantiatePath::Visible { calls }
+        | ModuleInstantiatePath::Alias { calls, .. }
+        | ModuleInstantiatePath::Package { calls, .. } => extend(calls),
+    };
+    let bound = match opening.imports.get(index).map(|edge| &edge.origin) {
+        Some(ImportOrigin::Enclosing(levels)) => Ok(hir::ModuleInstantiatePath::FromCurrent {
+            back_parent: *levels,
+            calls,
+        }),
+        Some(ImportOrigin::Alias(name, depth)) => Ok(hir::ModuleInstantiatePath::FromImport {
+            alias_depth: *depth,
+            import_name: hir::Identifier(name.clone()),
+            calls,
+        }),
+        Some(ImportOrigin::Package(name)) => Ok(hir::ModuleInstantiatePath::FromRoot {
+            calls: std::iter::once((hir::Identifier(name.clone()), Vec::new()))
+                .chain(calls)
+                .collect(),
+        }),
+        Some(ImportOrigin::MissingSibling(name)) => {
+            Err(crate::error::Error::UnknownChildModule { name: name.clone() })
         }
+        Some(ImportOrigin::UndeclaredPackage(name)) => {
+            Err(crate::error::Error::UndeclaredDependency { name: name.clone() })
+        }
+        None => Err(crate::error::Error::Invalid(
+            crate::error::Invalid::LateModuleOpening,
+        )),
+    };
+    let (path, opening_error) = match bound {
+        Ok(path) => (path, None),
+        Err(error) => (
+            hir::ModuleInstantiatePath::FromRoot { calls: Vec::new() },
+            Some(Box::new(error)),
+        ),
+    };
+    hir::ModuleItem::Import {
+        path,
+        import_name: extend(import_name),
+        checks: Vec::new(),
+        opening_error,
     }
 }
 

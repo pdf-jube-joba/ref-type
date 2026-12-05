@@ -74,12 +74,15 @@ impl Run<'_, '_> {
         self.verified = base.verified.clone();
         let boundary = self.checker.artifact_boundary();
         if standalone {
-            self.checker.reserve_roots(self.inputs.graph.roots);
+            for root in &self.inputs.graph.scopes {
+                self.checker.reserve_scoped_root(root);
+            }
         }
         Ok(boundary)
     }
 
     fn join(&mut self, root: &syntax::Module, unit: &MemoryUnit) -> Result<(), String> {
+        self.reserve(root);
         let paths = unit.manifest.coverage.iter().cloned().collect();
         self.checker
             .resolve_selection(root, &paths)
@@ -104,7 +107,9 @@ impl Run<'_, '_> {
     ) -> Result<(), elaboration::Diagnostic> {
         let baseline = self.checker.checkpoint();
         if purpose == Purpose::Standalone {
-            self.checker.reserve_roots(self.inputs.graph.roots);
+            for root in &self.inputs.graph.scopes {
+                self.checker.reserve_scoped_root(root);
+            }
         }
         let Ok(bytes) = baseline else {
             self.db.stats.scope_fallbacks += usize::from(purpose == Purpose::Dependency);
@@ -139,6 +144,7 @@ impl Run<'_, '_> {
         base: &Baseline,
         boundary: &mut ArtifactBoundary,
     ) -> Result<Result<(), elaboration::Diagnostic>, String> {
+        self.reserve(root);
         if let Err(e) = self.checker.resolve_selection(root, paths) {
             return Ok(Err(e));
         }

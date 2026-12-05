@@ -534,7 +534,7 @@ impl Database {
             let full = full_resolution.get_or_insert_with(|| {
                 let _phase = elaboration::profiling::Phase::start("query.resolve");
                 let _cost = timing::costs::Scope::enter("query.resolve");
-                resolve::resolve(&graph.selected(&available))
+                graph.resolve(&available)
             });
             let fallback;
             let resolved = match &*full {
@@ -542,7 +542,7 @@ impl Database {
                 Err(_) => {
                     let _phase = elaboration::profiling::Phase::start("query.resolve-recovery");
                     let _cost = timing::costs::Scope::enter("query.resolve-recovery");
-                    fallback = resolve::resolve(&graph.selected(&selected));
+                    fallback = graph.resolve(&selected);
                     fallback.as_ref()
                 }
             };

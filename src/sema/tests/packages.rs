@@ -23,7 +23,7 @@ impl Drop for Cache {
 }
 
 fn cache_files(cache: &Cache, category: &str) -> Vec<PathBuf> {
-    let mut pending = vec![cache.0.join("typed-units-v3").join(category)];
+    let mut pending = vec![cache.0.join("typed-units-v4").join(category)];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -855,7 +855,7 @@ fn changed_dependency_receipt_cannot_authorize_a_typed_import() {
     let mut seed = Database::with_cache(&cache.0);
     let expected = seed.module(&source, &path);
     assert!(expected.is_success());
-    let store = ArtifactStore::new(cache.0.join("typed-units-v3"));
+    let store = ArtifactStore::new(cache.0.join("typed-units-v4"));
     let mut changed = 0;
     for path in cache_files(&cache, "artifacts") {
         let bytes = fs::read(path).unwrap();

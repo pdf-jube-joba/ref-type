@@ -431,7 +431,9 @@ fn term_dependencies(item: &ModuleItem) -> HashSet<String> {
     }
     fn selection(path: &ModuleInstantiatePath, names: &mut HashSet<String>) {
         let calls = match path {
-            ModuleInstantiatePath::FromImport { import_name, calls } => {
+            ModuleInstantiatePath::FromImport {
+                import_name, calls, ..
+            } => {
                 names.insert(import_name.0.clone());
                 calls
             }

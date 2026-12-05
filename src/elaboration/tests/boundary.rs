@@ -135,7 +135,9 @@ fn resolved_module_routes_are_independent_of_display_names() {
                     ModuleInstantiatePath::FromRoot { calls }
                     | ModuleInstantiatePath::FromModule { calls, .. }
                     | ModuleInstantiatePath::FromCurrent { calls, .. } => calls,
-                    ModuleInstantiatePath::FromImport { import_name, calls } => {
+                    ModuleInstantiatePath::FromImport {
+                        import_name, calls, ..
+                    } => {
                         assert!(import_name.1.is_some());
                         import_name.0 = "display_alias".into();
                         calls

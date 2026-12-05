@@ -1,10 +1,11 @@
 //! Resolution dependencies, including scopes, imports and macro environments.
 use crate::cache::{Fingerprint, fingerprint};
-use ::syntax::syntax::{Module, ModuleBody, ModuleInstantiatePath, ModuleItem};
+use ::syntax::syntax::{Module, ModuleBody, ModuleItem};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Unit<'a> {
     pub path: Vec<String>,
+    pub opening: std::sync::Arc<::syntax::opening::Opening>,
     pub module: &'a Module,
     pub dependencies: BTreeSet<usize>,
     pub local_key: Fingerprint,
@@ -12,6 +13,7 @@ pub(crate) struct Unit<'a> {
 
 pub(crate) struct ModuleGraph<'a> {
     pub roots: &'a [Module],
+    pub scopes: Vec<::syntax::opening::ScopedModule<'a>>,
     pub units: Vec<Unit<'a>>,
     pub indices: BTreeMap<Vec<String>, usize>,
     topology: Fingerprint,
@@ -28,13 +30,16 @@ impl<'a> ModuleGraph<'a> {
     pub fn structure(roots: &'a [Module]) -> Self {
         let mut graph = Self {
             roots,
+            scopes: Vec::new(),
             units: Vec::new(),
             indices: BTreeMap::new(),
             topology: fingerprint(&[]),
         };
-        for root in roots {
-            graph.collect(root, &[]);
+        let scopes = ::syntax::opening::bind_roots(roots, []);
+        for scope in &scopes {
+            graph.collect(scope);
         }
+        graph.scopes = scopes;
         graph
     }
 
@@ -43,12 +48,10 @@ impl<'a> ModuleGraph<'a> {
         // Header and scope membership changes can affect negative name lookups.
         graph.topology =
             fingerprint(format!("{:?}", graph.indices.keys().collect::<Vec<_>>()).as_bytes());
-        let mut aliases: BTreeMap<Vec<String>, BTreeMap<String, Vec<String>>> = BTreeMap::new();
         for index in 0..graph.units.len() {
             let _time = timing::Scope::module(|| graph.units[index].path.clone());
             let path = graph.units[index].path.clone();
             let parent = &path[..path.len() - 1];
-            let mut visible = aliases.get(parent).cloned().unwrap_or_default();
             let mut dependencies = BTreeSet::new();
             if let Some(parent) = graph.indices.get(parent) {
                 dependencies.insert(*parent);
@@ -97,109 +100,29 @@ impl<'a> ModuleGraph<'a> {
                         local,
                     )
                     .expect("surface declaration serializes");
-                    graph.include_imports(item, &path, &mut visible, &mut dependencies);
                 }
+            }
+            for target in graph.units[index].opening.source_dependencies() {
+                graph.include_path(target, &mut dependencies);
             }
             dependencies.remove(&index);
             graph.units[index].dependencies = dependencies;
             graph.units[index].local_key = fingerprint(&local);
-            aliases.insert(path, visible);
         }
     }
 
-    fn include_imports(
-        &self,
-        item: &ModuleItem,
-        path: &[String],
-        visible: &mut BTreeMap<String, Vec<String>>,
-        dependencies: &mut BTreeSet<usize>,
-    ) {
-        match item {
-            ModuleItem::Import {
-                path: selection,
-                import_name,
-            } => {
-                if let Some(target) = self.module_target(selection, path, visible) {
-                    self.include_path(&target, dependencies);
-                    visible.insert(import_name.0.clone(), target);
-                }
-            }
-            ModuleItem::UseMacro { import_name, .. } => {
-                if let Some(target) = visible.get(import_name.as_str()) {
-                    self.include_path(target, dependencies);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn module_target(
-        &self,
-        import: &ModuleInstantiatePath,
-        path: &[String],
-        visible: &BTreeMap<String, Vec<String>>,
-    ) -> Option<Vec<String>> {
-        match import {
-            ModuleInstantiatePath::Package {
-                declared: true,
-                package,
-                calls,
-            } => Some(
-                std::iter::once(package.0.clone())
-                    .chain(calls.iter().map(|(name, _)| name.0.clone()))
-                    .collect(),
-            ),
-            ModuleInstantiatePath::Package {
-                declared: false, ..
-            } => None,
-            ModuleInstantiatePath::Visible { calls, .. } => {
-                let first = &calls.first()?.0;
-                let mut child = path;
-                while !child.is_empty() {
-                    let parent = &child[..child.len() - 1];
-                    let mut target = parent.to_vec();
-                    target.push(first.0.clone());
-                    if let Some(sibling) = self.indices.get(&target)
-                        && sibling < self.indices.get(child)?
-                    {
-                        target.extend(calls.iter().skip(1).map(|(name, _)| name.0.clone()));
-                        return Some(target);
-                    }
-                    child = parent;
-                }
-                None
-            }
-            ModuleInstantiatePath::Alias { import_name, calls } => {
-                visible.get(import_name.as_str()).map(|base| {
-                    let mut target = base.clone();
-                    target.extend(calls.iter().map(|(name, _)| name.0.clone()));
-                    target
-                })
-            }
-        }
-    }
-
-    fn collect(&mut self, module: &'a Module, parent: &[String]) {
-        let mut path = parent.to_vec();
-        path.push(module.name.0.clone());
-        let mut occurrence = 1;
-        while self.indices.contains_key(&path) {
-            occurrence += 1;
-            *path.last_mut().unwrap() = format!("{}#{occurrence}", module.name.0);
-        }
+    fn collect(&mut self, scope: &::syntax::opening::ScopedModule<'a>) {
+        let path = scope.opening.path.clone();
         self.indices.insert(path.clone(), self.units.len());
         self.units.push(Unit {
-            path: path.clone(),
-            module,
+            path,
+            module: scope.source,
+            opening: scope.opening.clone(),
             dependencies: BTreeSet::new(),
             local_key: fingerprint(&[]),
         });
-        if let ModuleBody::Inline(items) = &module.body {
-            for item in items.iter() {
-                if let ModuleItem::ChildModule { module } = item {
-                    self.collect(module, &path);
-                }
-            }
+        for child in &scope.children {
+            self.collect(child);
         }
     }
 
@@ -236,61 +159,18 @@ impl<'a> ModuleGraph<'a> {
         fingerprint(&bytes)
     }
 
-    pub fn selected(&self, selected: &BTreeSet<usize>) -> Vec<Module> {
-        fn filter(
-            graph: &ModuleGraph<'_>,
-            module: &Module,
-            selected: &BTreeSet<usize>,
-        ) -> Option<Module> {
-            let index = graph
-                .units
-                .iter()
-                .position(|unit| std::ptr::eq(unit.module, module))?;
-            let _time = timing::Scope::module(|| graph.units[index].path.clone());
-            if !selected.contains(&index) {
-                return None;
-            }
-            let mut result = Module {
-                name: module.name.clone(),
-                parameters: module.parameters.clone(),
-                body: ModuleBody::External,
-                span: module.span,
-                declaration_spans: module.declaration_spans.clone(),
-                source: module.source.clone(),
-                header_source: module.header_source.clone(),
-            };
-            if let ModuleBody::Inline(items) = &module.body {
-                let mut filtered = Vec::new();
-                let mut spans = Vec::new();
-                for (index, item) in items.iter().enumerate() {
-                    let item = match item {
-                        ModuleItem::ChildModule { module } => {
-                            let Some(module) = filter(graph, module, selected) else {
-                                continue;
-                            };
-                            ModuleItem::ChildModule {
-                                module: Box::new(module),
-                            }
-                        }
-                        item => item.clone(),
-                    };
-                    filtered.push(item);
-                    spans.push(
-                        module
-                            .declaration_spans
-                            .get(index)
-                            .copied()
-                            .unwrap_or(module.span),
-                    );
-                }
-                result.body = ModuleBody::Inline(filtered.into());
-                result.declaration_spans = spans;
-            }
-            Some(result)
+    pub fn resolve(
+        &self,
+        selected: &BTreeSet<usize>,
+    ) -> Result<resolve::Project, resolve::Diagnostic> {
+        let mut session = resolve::Session::default();
+        for root in &self.scopes {
+            session.reserve_scoped_root(root);
         }
-        self.roots
-            .iter()
-            .filter_map(|root| filter(self, root, selected))
-            .collect()
+        session.resolve_reserved(|path| {
+            self.indices
+                .get(path)
+                .is_some_and(|index| selected.contains(index))
+        })
     }
 }

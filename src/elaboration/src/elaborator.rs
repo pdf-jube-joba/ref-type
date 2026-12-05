@@ -305,7 +305,9 @@ impl term_elaborator::Handler for GlobalEnvironment {
             ModuleInstantiatePath::FromRoot { calls } => {
                 (self.crate_env.root_module(), calls, Vec::new())
             }
-            ModuleInstantiatePath::FromImport { import_name, calls } => {
+            ModuleInstantiatePath::FromImport {
+                import_name, calls, ..
+            } => {
                 let Some(binding) = self.module_manager.hir_import(&self.crate_env, import_name)
                 else {
                     return Ok(None);

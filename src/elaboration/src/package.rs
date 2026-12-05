@@ -84,18 +84,12 @@ fn serialize_workspace<S: serde::Serializer>(
 }
 
 impl PackageChecker {
-    pub fn reserve_roots(&mut self, roots: &[Module]) {
-        for root in roots {
-            self.resolution.reserve_root(root);
-        }
+    pub fn reserve_scoped_root(&mut self, root: &syntax::opening::ScopedModule<'_>) {
+        self.resolution.reserve_scoped_root(root);
     }
 
     pub fn deferred_paths(&self) -> impl Iterator<Item = &[String]> {
         self.resolution.deferred_paths()
-    }
-
-    pub fn attach_deferred(&mut self, source: impl Fn(&[String]) -> Option<Module>) -> Option<()> {
-        self.resolution.attach_deferred(source)
     }
 
     pub fn check_reachable(

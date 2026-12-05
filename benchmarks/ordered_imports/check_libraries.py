@@ -48,6 +48,58 @@ def edit(workspace, filename, old, new, count=1):
     path.write_text(text.replace(old, new))
 
 
+def list_scope_fixture(libraries, directory, inline):
+    make_slice(libraries, directory)
+    folder = directory / "libs/std/src/Data/List/Mapping"
+    parent = folder / "Composition.ref"
+    leaf = folder / "Composition/Prop.ref"
+    body = leaf.read_text() + r"\definition witness[x: A]: captured!{} := x;" + "\n"
+    if inline:
+        declaration = "\\module Prop {\n" + body + "}"
+        leaf.unlink()
+    else:
+        declaration = r"\module Prop;"
+        leaf.write_text(body)
+
+    def write(captured, later):
+        parent.write_text(
+            f"\\definition Chosen: \\Set := {captured};\n"
+            "\\macro captured() := Chosen;\n"
+            f"{declaration}\n"
+            f"\\definition Later: \\Set := {later};\n"
+        )
+
+    return write
+
+
+def check_list_scopes(libraries, checker, root):
+    for layout in ("external", "inline"):
+        for label, target in (("focus", LIST_LEAF), ("package", "std")):
+            warm = root / layout / label / "warm"
+            write = list_scope_fixture(libraries, warm, layout == "inline")
+            for edit, captured, later, outcome in (
+                ("seed", "A", "A", "accepted"),
+                ("later", "A", "C", "accepted"),
+                ("capture", "B", "C", "rejected"),
+            ):
+                write(captured, later)
+                name = f"list-{layout}-{label}-{edit}"
+                package = label == "package"
+                report, log = check(name, checker, warm, target, outcome, package)
+                if edit == "seed":
+                    seed_coverage = report["verified_modules"]
+                    continue
+                fresh = root / layout / label / edit
+                list_scope_fixture(libraries, fresh, layout == "inline")(captured, later)
+                reference, cold_log = check(name + "-cold", checker, fresh, target, outcome, package)
+                if report["verified_modules"] != reference["verified_modules"] or log != cold_log:
+                    raise AssertionError(f"{name}: warm and cold results differ")
+                if edit == "later" and report["verified_modules"] != seed_coverage:
+                    raise AssertionError(f"{name}: editing a later declaration changed coverage")
+                if edit == "capture" and "types are not convertible" not in log:
+                    raise AssertionError(f"{name}: missing capture type mismatch")
+
+
 def run(args):
     checker = args.checker.resolve(strict=True)
     root = args.new_directory.resolve()
@@ -83,6 +135,7 @@ def run(args):
         if "types are not convertible" not in warm_error or warm_error != cold_error:
             raise AssertionError(f"{label}: diagnostics differ\n{warm_error}\n{cold_error}")
         edit(warm, path, new, old)
+    check_list_scopes(args.pinned_libraries, checker, root / "list-scopes")
 
 
 if __name__ == "__main__":

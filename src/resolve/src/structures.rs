@@ -532,7 +532,9 @@ impl Resolver {
                 && let Some(mut import) =
                     import_name.1.and_then(|id| self.imports.get(&id)).cloned()
             {
-                if let ModuleInstantiatePath::FromImport { calls, import_name } = path.as_mut()
+                if let ModuleInstantiatePath::FromImport {
+                    calls, import_name, ..
+                } = path.as_mut()
                     && let Some(base) = import_name.1.and_then(|id| self.imports.get(&id))
                     && let Some(&module) = remapping.get(&base.target)
                 {

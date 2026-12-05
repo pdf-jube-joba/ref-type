@@ -102,7 +102,7 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     };
     let (cold, cold_report) = run("B", "reference");
     assert!(cold.status.success(), "{}", output_details(&cold));
-    let store = Path::new("typed-units-v3/artifacts");
+    let store = Path::new("typed-units-v4/artifacts");
     let reference = fixture.0.join("reference").join(store);
     let records = manifests(&reference);
     let relative = records
@@ -204,8 +204,8 @@ fn interrupted_focus_publishes_generic_dependencies_for_a_second_process() {
     );
     assert_generic_import(&second_report);
 
-    let orphan = fixture.0.join("orphan/typed-units-v3");
-    let original = fixture.0.join("reference/typed-units-v3");
+    let orphan = fixture.0.join("orphan/typed-units-v4");
+    let original = fixture.0.join("reference/typed-units-v4");
     copy_tree(&original.join("objects"), &orphan.join("objects"));
     for (path, _) in &records {
         let pending = orphan
@@ -336,4 +336,54 @@ fn edits_to_an_external_childs_declaration_scope_match_focused_and_whole_checks(
             "{case}: {report}"
         );
     }
+}
+
+#[test]
+fn restored_dependency_projection_rebinds_unchecked_child_imports() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("app/ref.toml", "[package]\nname='app'");
+    fixture.write(
+        "app/src/root.ref",
+        r"\module Values { \inductive Two: \Set := | a: Two | b: Two; }
+        \module Families {
+            \import { @Values[] \as T };
+            \module Fixed(x: @T.Two) { \module Inner { \definition chosen: @T.Two := x; } }
+        }
+        \module Proof;",
+    );
+    let proof = r"\import { @Values[] \as T,
+        @Families[].Fixed[x := @T.Two::a] \as F,
+        @Families[].Fixed[x := @T.Two::b] \as G,
+        @F.Inner[] \as X };
+        \definition law: @X.chosen = @T.Two::a := \refl(@T.Two::a); \infer law;";
+    let run = |cache: &str| {
+        fixture.check_with_report(
+            &fixture.0.join("app"),
+            &[
+                "--module",
+                "app.Proof",
+                "--module-only",
+                "--diagnostics",
+                "compact",
+                "--cache-dir",
+                cache,
+            ],
+        )
+    };
+    fixture.write("app/src/Proof.ref", proof);
+    let (seed, _) = run("warm");
+    assert!(seed.status.success(), "{}", output_details(&seed));
+    fixture.write("app/src/Proof.ref", &proof.replace("@F.Inner", "@G.Inner"));
+    let (warm, reused) = run("warm");
+    let (cold, fresh) = run("cold");
+    assert!(!cold.status.success(), "{}", output_details(&cold));
+    assert_eq!(warm.status.code(), cold.status.code());
+    assert_eq!(warm.stderr, cold.stderr);
+    assert!(
+        std::str::from_utf8(&cold.stderr)
+            .unwrap()
+            .contains("types are not convertible")
+    );
+    assert_eq!(reused["verified_modules"], fresh["verified_modules"]);
+    assert!(reused["storage"]["environment_imports"].as_u64().unwrap() > 0);
 }

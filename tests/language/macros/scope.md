@@ -460,3 +460,35 @@ expect = "reject"
   \use { @Selected.plus };
 }
 ```
+
+## Nested openings select aliases at their declaration sites
+
+Two children inherit the same parameterized alias. One child shadows it before selecting a macro. Both macros return the argument of the selected instance.
+
+```toml case
+id = "nested-use-inherits-or-shadows-parameterized-alias"
+scope = "package"
+expect = "accept"
+```
+
+```ref file=src/root.ref
+\module Values { \inductive Two: \Set := | a: Two | b: Two; }
+\module Templates {
+  \import { @Values[] \as T };
+  \module At(x: @T.Two) { \macro value() := x; }
+}
+\module Parent {
+  \import { @Values[] \as T, @Templates[] \as Library, @Library.At[x := @T.Two::a] \as M };
+  \module Inner {
+    \module Inherited {
+      \use { @M.value };
+      \definition law: value!{} = @T.Two::a := \refl(@T.Two::a);
+    }
+    \module Shadow {
+      \import { @Library.At[x := @T.Two::b] \as M };
+      \use { @M.value };
+      \definition law: value!{} = @T.Two::b := \refl(@T.Two::b);
+    }
+  }
+}
+```

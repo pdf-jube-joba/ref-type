@@ -226,7 +226,7 @@ fn checkpoint_save_failures_are_reported_without_progress_and_can_be_repaired() 
         r"\module Main { \definition P: \Prop := \forall (P: \Prop) -> P -> P; }",
     );
     let blocked = fixture.write(
-        "refcache/typed-units-v3/artifacts",
+        "refcache/typed-units-v4/artifacts",
         "blocked artifact directory",
     );
     let (output, report) = fixture.check_with_report(&fixture.0, &["--checkpoint-seconds", "0"]);

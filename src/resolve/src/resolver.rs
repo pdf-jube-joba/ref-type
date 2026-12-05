@@ -104,7 +104,7 @@ pub struct Project {
 
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Clone, Default)]
 struct Scope {
-    declaration_index: usize,
+    site: DeclarationSite,
     compiled: bool,
     closed: bool,
     parent: Option<ModuleId>,
@@ -127,7 +127,26 @@ struct TermScope {
     import_ids: Arc<FxHashMap<String, BindingId>>,
 }
 
+#[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Clone, Default)]
+struct DeclarationSite {
+    position: usize,
+    terms: Option<TermScope>,
+}
+
 impl Scope {
+    fn import_at(
+        &self,
+        site: Option<&DeclarationSite>,
+        name: &str,
+    ) -> Option<(ModuleId, Option<BindingId>)> {
+        let (imports, bindings) = site
+            .and_then(|s| s.terms.as_ref())
+            .map_or((&self.imports, &self.import_ids), |s| {
+                (&s.imports, &s.import_ids)
+            });
+        Some((*imports.get(name)?, bindings.get(name).copied()))
+    }
+
     fn terms(&self) -> TermScope {
         TermScope {
             names: self.names.clone(),
@@ -140,10 +159,15 @@ impl Scope {
 impl Scope {
     fn specialization(&self) -> Self {
         if !self.compiled {
-            return self.clone();
+            let mut scope = self.clone();
+            scope.site.terms = None;
+            return scope;
         }
         Self {
-            declaration_index: self.declaration_index,
+            site: DeclarationSite {
+                position: self.site.position,
+                terms: None,
+            },
             compiled: true,
             closed: self.closed,
             parent: self.parent,
@@ -183,7 +207,7 @@ mod reference_checkpoint;
 mod argument_debug;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct DeferredSyntax(syntax::syntax::Module);
+struct DeferredSyntax(syntax::syntax::Module, Arc<syntax::opening::Opening>);
 impl artifact::Relocate for DeferredSyntax {
     fn relocate(&mut self, _: &mut artifact::Relocation) -> artifact::Result<()> {
         Ok(())
@@ -205,9 +229,8 @@ struct Resolver {
     module_parameters: FxHashMap<ModuleId, Vec<RightBind>>,
     #[serde(with = "scope_checkpoint")]
     scopes: Vec<Scope>,
-    root_order: Vec<ModuleId>,
     input: FxHashMap<ModuleId, Module>,
-    deferred: FxHashMap<ModuleId, DeferredSyntax>,
+    deferred: FxHashMap<ModuleId, Option<DeferredSyntax>>,
     output: FxHashMap<ModuleId, Module>,
     #[serde(skip)]
     changed_roots: FxHashSet<ModuleId>,
@@ -241,39 +264,16 @@ struct Resolver {
     dependency_stack: Vec<(ModuleId, usize)>,
     selected_modules: BTreeSet<(ModuleId, ModuleId)>,
     declaration_counts: FxHashMap<ModuleId, usize>,
-    child_term_scopes: FxHashMap<ModuleId, TermScope>,
 }
 
 pub fn resolve(modules: &[syntax::syntax::Module]) -> Result<Project, Diagnostic> {
     let _cost = timing::costs::Scope::enter("resolve.total");
-    let mut resolver = Resolver::default();
-    resolver.scopes.push(Scope::default());
-    let mut roots: Vec<_> = {
-        let _cost = timing::costs::Scope::enter("resolve.lower-syntax");
-        modules.iter().cloned().map(lower::module).collect()
-    };
-    for module in &mut roots {
-        resolver.reserve(ModuleId(0), module);
+    let mut session = Session::default();
+    for module in syntax::opening::bind_roots(modules, []) {
+        session.reserve_scoped_root(&module);
     }
-    let mut ids: Vec<_> = resolver.input.keys().copied().collect();
-    ids.sort_by_key(|id| id.0);
-    for id in ids {
-        resolver.module(id)?;
-    }
-    fn assemble(module: &mut Module, outputs: &mut FxHashMap<ModuleId, Module>) {
-        let _cost = timing::costs::Scope::enter("resolve.assemble");
-        *module = outputs.remove(&module.id).expect("resolved module");
-        if let ModuleBody::Inline(items) = &mut module.body {
-            for item in std::sync::Arc::make_mut(items) {
-                if let ModuleItem::ChildModule { module } = item {
-                    assemble(module, outputs);
-                }
-            }
-        }
-    }
-    for module in &mut roots {
-        assemble(module, &mut resolver.output);
-    }
+    let project = session.resolve_reserved(|_| true)?;
+    let resolver = &session.resolver;
     timing::costs::count("resolve.reference-probes", || {
         resolver.reference_probes.get()
     });
@@ -284,14 +284,7 @@ pub fn resolve(modules: &[syntax::syntax::Module]) -> Result<Project, Diagnostic
         resolver.declarations.len() as u64
     });
     timing::costs::count("resolve.scopes", || resolver.scopes.len() as u64);
-    Ok(Project {
-        declarations: resolver.declarations,
-        order: resolver.order,
-        modules: roots,
-        imports: resolver.imports,
-        references: resolver.references.into_inner(),
-        bindings: resolver.global_bindings,
-    })
+    Ok(project)
 }
 
 /// Append dependency-ordered packages without reallocating earlier identities.
@@ -360,40 +353,20 @@ impl Session {
     }
 
     pub fn reserve_root(&mut self, module: &syntax::syntax::Module) {
+        let scoped = syntax::opening::bind_roots(
+            std::slice::from_ref(module),
+            self.roots.iter().map(|r| r.name.0.clone()),
+        );
+        self.reserve_scoped_root(&scoped[0]);
+    }
+
+    pub fn reserve_scoped_root(&mut self, module: &syntax::opening::ScopedModule<'_>) {
         let resolver = &mut self.resolver;
         if resolver.scopes.is_empty() {
             resolver.scopes.push(Scope::default());
         }
-        fn defer(resolver: &mut Resolver, id: ModuleId, module: &syntax::syntax::Module) {
-            let children: Vec<_> = match &resolver.input[&id].body {
-                ModuleBody::Inline(items) => items
-                    .iter()
-                    .filter_map(|item| {
-                        if let ModuleItem::ChildModule { module } = item {
-                            Some(module.id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                ModuleBody::External => Vec::new(),
-            };
-            if let syntax::syntax::ModuleBody::Inline(items) = &module.body {
-                for (id, child) in children.into_iter().zip(items.iter().filter_map(|item| {
-                    if let syntax::syntax::ModuleItem::ChildModule { module } = item {
-                        Some(module.as_ref())
-                    } else {
-                        None
-                    }
-                })) {
-                    defer(resolver, id, child);
-                }
-            }
-            resolver.deferred.insert(id, DeferredSyntax(module.clone()));
-        }
         let mut root = lower::module_headers(module);
-        resolver.reserve(ModuleId(0), &mut root);
-        defer(resolver, root.id, module);
+        resolver.reserve(ModuleId(0), &mut root, Some(module));
         resolver.changed_roots.insert(root.id);
         self.roots.push(root);
     }
@@ -414,21 +387,27 @@ impl Session {
         if !self.contains_package(module.name.as_str()) {
             self.reserve_root(module);
         }
+        self.resolve_reserved(|path| {
+            selected.map_or_else(
+                || {
+                    path.first()
+                        .is_some_and(|name| name == module.name.as_str())
+                },
+                |selected| selected.iter().any(|request| request.starts_with(path)),
+            )
+        })
+    }
+
+    pub fn resolve_reserved(
+        &mut self,
+        selected: impl Fn(&[String]) -> bool,
+    ) -> Result<Project, Diagnostic> {
         let resolver = &mut self.resolver;
         let mut ids: Vec<_> = resolver
             .input
             .keys()
             .copied()
-            .filter(|id| {
-                let path = &resolver.paths[id];
-                selected.map_or_else(
-                    || {
-                        path.first()
-                            .is_some_and(|name| name == module.name.as_str())
-                    },
-                    |selected| selected.iter().any(|request| request.starts_with(path)),
-                )
-            })
+            .filter(|id| selected(&resolver.paths[id]))
             .collect();
         ids.sort_by_key(|id| id.0);
         for id in ids {
@@ -540,10 +519,11 @@ impl Session {
 
     pub fn attach_deferred(
         &mut self,
-        source: impl Fn(&[String]) -> Option<syntax::syntax::Module>,
+        source: impl Fn(&[String]) -> Option<(syntax::syntax::Module, Arc<syntax::opening::Opening>)>,
     ) -> Option<()> {
         for (id, syntax) in &mut self.resolver.deferred {
-            syntax.0 = source(&self.resolver.paths[id])?;
+            let (module, opening) = source(&self.resolver.paths[id])?;
+            *syntax = Some(DeferredSyntax(module, opening));
         }
         Some(())
     }
@@ -626,7 +606,7 @@ impl Session {
             // Descendant bodies have their own deferred entry; lowering only uses headers here.
             Some(())
         }
-        for deferred in resolver.deferred.values_mut() {
+        for deferred in resolver.deferred.values_mut().flatten() {
             surface(&mut deferred.0, &source)?;
         }
         for declaration in &mut resolver.declarations {
@@ -675,29 +655,49 @@ impl Resolver {
         name.1 = Some(id);
         id
     }
-    fn reserve(&mut self, parent: ModuleId, module: &mut Module) {
+    fn reserve(
+        &mut self,
+        parent: ModuleId,
+        module: &mut Module,
+        source: Option<&syntax::opening::ScopedModule<'_>>,
+    ) {
         let _cost = timing::costs::Scope::enter("resolve.reserve");
         module.id = ModuleId(self.scopes.len() as u32);
-        if parent == ModuleId(0) {
-            self.root_order.push(module.id);
+        if let Some(source) = source {
+            self.deferred.insert(
+                module.id,
+                Some(DeferredSyntax(
+                    source.source.clone(),
+                    source.opening.clone(),
+                )),
+            );
         }
         self.assign_binding(&mut module.name);
-        let occurrence = self
-            .occurrences
-            .entry((parent, module.name.0.clone()))
-            .or_default();
-        *occurrence += 1;
-        let component = if *occurrence == 1 {
-            module.name.0.clone()
+        let path = if let Some(source) = source {
+            source.opening.path.clone()
         } else {
-            format!("{}#{occurrence}", module.name.0)
+            let occurrence = self
+                .occurrences
+                .entry((parent, module.name.0.clone()))
+                .or_default();
+            *occurrence += 1;
+            let component = if *occurrence == 1 {
+                module.name.0.clone()
+            } else {
+                format!("{}#{occurrence}", module.name.0)
+            };
+            let mut path = self.paths.get(&parent).cloned().unwrap_or_default();
+            path.push(component);
+            path
         };
-        let mut path = self.paths.get(&parent).cloned().unwrap_or_default();
-        path.push(component);
         self.source_module_site(&path);
         self.paths.insert(module.id, path);
         let _time = timing::Scope::module(|| self.path(module.id));
         self.scopes.push(Scope {
+            site: DeclarationSite {
+                position: module.opening.position,
+                terms: None,
+            },
             parent: Some(parent),
             ..Scope::default()
         });
@@ -705,9 +705,10 @@ impl Resolver {
             .entry(module.name.0.clone())
             .or_insert(module.id);
         if let ModuleBody::Inline(items) = &mut module.body {
+            let mut children = source.into_iter().flat_map(|s| &s.children);
             for item in std::sync::Arc::make_mut(items) {
                 if let ModuleItem::ChildModule { module: child } = item {
-                    self.reserve(module.id, child);
+                    self.reserve(module.id, child, children.next());
                 }
             }
         }
@@ -838,24 +839,15 @@ impl Resolver {
         });
         result
     }
-    fn lexical_lookup<T>(
+    fn lexical_scopes(
         &self,
-        mut module: ModuleId,
-        inherit: bool,
-        mut lookup: impl FnMut(ModuleId, &Scope, Option<&TermScope>) -> Option<T>,
-    ) -> Option<T> {
-        let mut at_declaration = None;
-        loop {
-            let scope = &self.scopes[module.0 as usize];
-            if let Some(value) = lookup(module, scope, at_declaration) {
-                return Some(value);
-            }
-            if !inherit {
-                return None;
-            }
-            at_declaration = self.child_term_scopes.get(&module);
-            module = scope.parent?;
-        }
+        module: ModuleId,
+    ) -> impl Iterator<Item = (ModuleId, &Scope, Option<&DeclarationSite>)> {
+        std::iter::successors(Some((module, None)), |(id, _)| {
+            let scope = &self.scopes[id.0 as usize];
+            scope.parent.map(|parent| (parent, Some(&scope.site)))
+        })
+        .map(|(id, site)| (id, &self.scopes[id.0 as usize], site))
     }
 
     fn find_name(
@@ -865,10 +857,14 @@ impl Resolver {
         inherit: bool,
     ) -> Option<(ModuleId, BindingId)> {
         let spelling = name.trim_end_matches('^');
-        self.lexical_lookup(module, inherit, |owner, scope, snapshot| {
-            let names = snapshot.map_or(&scope.names, |s| &s.names);
-            names.get(spelling).map(|&id| (owner, id))
-        })
+        self.lexical_scopes(module)
+            .take(if inherit { usize::MAX } else { 1 })
+            .find_map(|(owner, scope, site)| {
+                let names = site
+                    .and_then(|s| s.terms.as_ref())
+                    .map_or(&scope.names, |s| &s.names);
+                names.get(spelling).map(|&id| (owner, id))
+            })
     }
 
     fn reference_path(&self, module: ModuleId) -> Arc<Vec<String>> {
@@ -973,14 +969,17 @@ impl Resolver {
         module: ModuleId,
         name: &str,
     ) -> Option<(ModuleId, Option<BindingId>)> {
-        self.lexical_lookup(module, true, |_, scope, snapshot| {
-            let (imports, bindings) = snapshot.map_or((&scope.imports, &scope.import_ids), |s| {
-                (&s.imports, &s.import_ids)
-            });
-            imports
-                .get(name)
-                .map(|&target| (target, bindings.get(name).copied()))
-        })
+        self.lexical_scopes(module)
+            .find_map(|(_, scope, site)| scope.import_at(site, name))
+    }
+
+    fn opening_alias(
+        &self,
+        name: &str,
+        depth: Option<usize>,
+    ) -> Option<(ModuleId, Option<BindingId>)> {
+        let (_, scope, site) = self.lexical_scopes(self.current).nth(depth?)?;
+        scope.import_at(site, name)
     }
 
     fn import(&self, module: ModuleId, name: &str) -> Option<ModuleId> {
@@ -1047,8 +1046,13 @@ impl Resolver {
         let location = self.location.clone();
         self.current = id;
         let input = self.input.get_mut(&id).expect("reserved module");
-        if let Some(DeferredSyntax(syntax)) = self.deferred.remove(&id) {
-            let mut module = lower::deferred_module(syntax, &input.body);
+        if let Some(deferred) = self.deferred.remove(&id) {
+            let Some(DeferredSyntax(syntax, opening)) = deferred else {
+                return Err(self.error(crate::error::Error::Invalid(
+                    crate::error::Invalid::ExternalModuleWasNotLoaded,
+                )));
+            };
+            let mut module = lower::deferred_module(syntax, &opening, &input.body);
             module.id = id;
             module.name = input.name.clone();
             *input = module;
@@ -1076,27 +1080,18 @@ impl Resolver {
                 crate::error::Invalid::ExternalModuleWasNotLoaded,
             )));
         };
-        let mut opening = 0;
-        for (index, item) in items.iter().enumerate() {
-            let phase = match item {
-                ModuleItem::Import { .. } => 0,
-                ModuleItem::UseMacro { .. } => 1,
-                _ => 2,
-            };
-            if phase < opening {
-                self.location = module.source.as_ref().map(|source| SourceLocation {
-                    source: source.clone(),
-                    span: module
-                        .declaration_spans
-                        .get(index)
-                        .copied()
-                        .unwrap_or(module.span),
-                });
-                return Err(self.error(crate::error::Error::Invalid(
-                    crate::error::Invalid::LateModuleOpening,
-                )));
-            }
-            opening = phase;
+        if let Some(index) = module.opening.invalid_at {
+            self.location = module.source.as_ref().map(|source| SourceLocation {
+                source: source.clone(),
+                span: module
+                    .declaration_spans
+                    .get(index)
+                    .copied()
+                    .unwrap_or(module.span),
+            });
+            return Err(self.error(crate::error::Error::Invalid(
+                crate::error::Invalid::LateModuleOpening,
+            )));
         }
         let has_macro_items =
             self.collect_macro_scope(id, items, &module.declaration_spans, module.source.clone())?;
@@ -1211,24 +1206,17 @@ impl Resolver {
                 }
             }
             ModuleItem::ChildModule { module } => {
-                if let Some(&(owner, index)) = self.dependency_stack.last()
-                    && owner == self.current
-                {
-                    self.scopes[module.id.0 as usize].declaration_index = index;
-                }
-                self.child_term_scopes
-                    .insert(module.id, self.scopes[self.current.0 as usize].terms());
+                self.scopes[module.id.0 as usize].site.terms =
+                    Some(self.scopes[self.current.0 as usize].terms());
             }
             ModuleItem::Import {
                 path,
                 import_name,
                 checks,
-                unavailable_package,
+                opening_error,
             } => {
-                if let Some(package) = unavailable_package {
-                    return Err(self.error(crate::error::Error::UndeclaredDependency {
-                        name: package.0.clone(),
-                    }));
+                if let Some(error) = opening_error {
+                    return Err(self.error((**error).clone()));
                 }
                 self.resolve_import(path, import_name, checks)?;
             }
@@ -1243,12 +1231,14 @@ impl Resolver {
                 after,
             } => self.register_macro(name, MacroKind::Named, before, after)?,
             ModuleItem::UseMacro {
+                alias_depth,
                 import_name,
                 macro_name,
                 name,
             } => {
                 let target = self
-                    .import(self.current, import_name.as_str())
+                    .opening_alias(import_name.as_str(), *alias_depth)
+                    .map(|(target, _)| target)
                     .ok_or_else(|| {
                         self.error(crate::error::Error::UnknownImport {
                             name: import_name.0.clone(),
@@ -1294,21 +1284,19 @@ impl Resolver {
         }
         Ok(())
     }
-    fn visible(&self, mut module: ModuleId) -> Vec<(usize, &MacroBinding)> {
-        let mut distance = 0;
+    fn visible(&self, module: ModuleId) -> Vec<(usize, &MacroBinding)> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
-        let mut limit = self.dependency_stack.last().and_then(|&(owner, index)| {
+        let local_limit = self.dependency_stack.last().and_then(|&(owner, index)| {
             (owner == module
                 && self
-                    .work
+                    .input
                     .get(&owner)
-                    .and_then(|w| w.items.get(index))
-                    .is_some_and(|item| matches!(item, ModuleItem::Import { .. })))
+                    .is_some_and(|m| index < m.opening.imports_end))
             .then_some(0)
         });
-        loop {
-            let scope = &self.scopes[module.0 as usize];
+        for (distance, (_, scope, site)) in self.lexical_scopes(module).enumerate() {
+            let limit = site.map(|s| s.position).or(local_limit);
             result.extend(
                 scope
                     .macros
@@ -1318,10 +1306,6 @@ impl Resolver {
                     .filter(|d| seen.insert(d.name.0.clone()))
                     .map(|d| (distance, d)),
             );
-            let Some(parent) = scope.parent else { break };
-            limit = Some(scope.declaration_index);
-            distance += 1;
-            module = parent;
         }
         result
     }
@@ -1594,55 +1578,7 @@ impl Resolver {
                 name: name.0.clone(),
             }));
         }
-        if let ModuleInstantiatePath::FromCurrent { calls, back_parent } = path {
-            let first = &calls
-                .first()
-                .ok_or_else(|| {
-                    self.error(crate::error::Error::Invalid(
-                        crate::error::Invalid::UnresolvedModuleExpression,
-                    ))
-                })?
-                .0;
-            *back_parent = self
-                .visible_sibling_distance(first.as_str())
-                .ok_or_else(|| {
-                    self.error(crate::error::Error::UnknownChildModule {
-                        name: first.0.clone(),
-                    })
-                })?;
-        }
         self.resolve_import_in_scope(path, name, checks, ImportContext::Opening)
-    }
-
-    fn visible_sibling_distance(&self, name: &str) -> Option<usize> {
-        let mut child = self.current;
-        for distance in 1.. {
-            let scope = &self.scopes[child.0 as usize];
-            let parent = scope.parent?;
-            if parent == ModuleId(0)
-                && self
-                    .input
-                    .get(&child)
-                    .is_some_and(|m| m.span == SourceSpan::default() && m.source.is_none())
-            {
-                return None;
-            }
-            if let Some(sibling) = self.scopes[parent.0 as usize].children.get(name) {
-                let earlier = if parent == ModuleId(0) {
-                    self.root_order
-                        .iter()
-                        .take_while(|&&id| id != child)
-                        .any(|id| id == sibling)
-                } else {
-                    self.scopes[sibling.0 as usize].declaration_index < scope.declaration_index
-                };
-                if earlier {
-                    return Some(distance);
-                }
-            }
-            child = parent;
-        }
-        None
     }
 
     fn validate_opening_argument(&self, expression: &SExp) -> Result<(), Diagnostic> {
@@ -1734,10 +1670,20 @@ impl Resolver {
                 }
                 (base, calls)
             }
-            ModuleInstantiatePath::FromImport { import_name, calls } => {
-                let (target, binding) = self
-                    .imported_binding(self.current, import_name.as_str())
-                    .ok_or_else(|| {
+            ModuleInstantiatePath::FromImport {
+                alias_depth,
+                import_name,
+                calls,
+            } => {
+                let (target, binding) = match context {
+                    ImportContext::Opening => {
+                        self.opening_alias(import_name.as_str(), *alias_depth)
+                    }
+                    ImportContext::Specialization(_) => {
+                        self.imported_binding(self.current, import_name.as_str())
+                    }
+                }
+                .ok_or_else(|| {
                     self.error(crate::error::Error::UnknownImport {
                         name: import_name.0.clone(),
                     })

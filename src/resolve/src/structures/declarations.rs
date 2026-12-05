@@ -74,6 +74,7 @@ impl Resolver {
         let span = location.as_ref().map_or(SourceSpan::default(), |l| l.span);
         let parent = self.current;
         let mut module = Module {
+            opening: Default::default(),
             id: ModuleId::default(),
             name: Identifier(format!("<definition:{}>", name.0)),
             parameter_sources: binders
@@ -100,7 +101,7 @@ impl Resolver {
             source: location.as_ref().map(|l| l.source.clone()),
             header_source: location.as_ref().map(|l| l.source.clone()),
         };
-        self.reserve(parent, &mut module);
+        self.reserve(parent, &mut module, None);
         self.module(module.id)?;
         self.current = module.id;
         self.location = location.clone();
@@ -347,6 +348,7 @@ impl Resolver {
             });
         }
         let mut module = Module {
+            opening: Default::default(),
             id: ModuleId::default(),
             name: Identifier(format!("<structure:{}>", name.as_str())),
             parameters: telescope,
@@ -358,7 +360,7 @@ impl Resolver {
             source: location.as_ref().map(|l| l.source.clone()),
             header_source: location.as_ref().map(|l| l.source.clone()),
         };
-        self.reserve(self.current, &mut module);
+        self.reserve(self.current, &mut module, None);
         self.module(module.id)?;
         self.location = location;
         let mut field_scope = Vec::new();
@@ -458,6 +460,7 @@ impl Resolver {
                     }
                 };
                 let mut checker = Module {
+                    opening: Default::default(),
                     id: ModuleId::default(),
                     name: Identifier(format!("<default:{}.{}>", name.0, field.0)),
                     parameters: required.clone(),
@@ -469,7 +472,7 @@ impl Resolver {
                     source: module.source.clone(),
                     header_source: module.header_source.clone(),
                 };
-                self.reserve(self.current, &mut checker);
+                self.reserve(self.current, &mut checker, None);
                 self.module(checker.id)?;
                 self.location = module.source.as_ref().map(|source| SourceLocation {
                     source: source.clone(),

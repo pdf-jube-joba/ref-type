@@ -64,9 +64,17 @@ impl Name {
     }
 }
 
+#[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Debug, Default, Clone, Copy)]
+pub struct OpeningBoundary {
+    pub position: usize,
+    pub imports_end: usize,
+    pub invalid_at: Option<usize>,
+}
+
 // module definition
 #[derive(artifact::Relocate, serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct Module {
+    pub opening: OpeningBoundary,
     pub id: ModuleId,
     pub name: Identifier,
     pub parameters: Vec<RightBind>, // given parameters for module
@@ -148,7 +156,7 @@ pub enum ModuleItem {
         module: Box<Module>,
     },
     Import {
-        unavailable_package: Option<Identifier>,
+        opening_error: Option<Box<crate::error::Error>>,
         path: ModuleInstantiatePath,
         import_name: Identifier,
         checks: Vec<(SExp, SExp)>,
@@ -164,6 +172,7 @@ pub enum ModuleItem {
         after: SExp,
     },
     UseMacro {
+        alias_depth: Option<usize>,
         import_name: Identifier,
         macro_name: Identifier,
         name: Identifier,
@@ -218,6 +227,7 @@ pub enum ModuleInstantiatePath {
         calls: Vec<ModuleCall>,
     },
     FromImport {
+        alias_depth: Option<usize>,
         import_name: Identifier,
         calls: Vec<ModuleCall>,
     },

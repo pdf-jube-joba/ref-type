@@ -17,40 +17,6 @@ fn hash(value: &impl Serialize) -> Fingerprint {
     fingerprint(&postcard::to_allocvec(value).expect("unit input serialization"))
 }
 
-fn resolved_demand(
-    graph: &ModuleGraph<'_>,
-    domain: &BTreeSet<usize>,
-    targets: &BTreeSet<usize>,
-) -> Paths {
-    let mut resolver = resolve::Session::default();
-    for &index in domain {
-        resolver.reserve_root(&graph.roots[index]);
-    }
-    for &index in domain {
-        let root = &graph.roots[index];
-        let selected: Paths = targets
-            .iter()
-            .map(|&i| &graph.units[i].path)
-            .filter(|path| path[0] == root.name.0)
-            .cloned()
-            .collect();
-        if !selected.is_empty() && resolver.append_selected(root, Some(&selected)).is_err() {
-            return Paths::new();
-        }
-    }
-    resolver
-        .resolved_source_paths()
-        .filter_map(|path| {
-            (1..=path.len()).rev().find_map(|n| {
-                graph
-                    .indices
-                    .get(&path[..n])
-                    .map(|&i| graph.units[i].path.clone())
-            })
-        })
-        .collect()
-}
-
 struct Inputs<'a> {
     graph: &'a ModuleGraph<'a>,
     context: Fingerprint,
@@ -104,6 +70,19 @@ struct Run<'a, 'g> {
 }
 
 impl Run<'_, '_> {
+    fn reserve(&mut self, root: &syntax::Module) {
+        if !self.checker.has_resolution(root.name.as_str()) {
+            let scope = self
+                .inputs
+                .graph
+                .scopes
+                .iter()
+                .find(|scope| std::ptr::eq(scope.source, root))
+                .expect("package root");
+            self.checker.reserve_scoped_root(scope);
+        }
+    }
+
     fn family(&self) -> Fingerprint {
         hash(&(
             b"checked-dependencies",
@@ -117,6 +96,7 @@ impl Run<'_, '_> {
         root: &syntax::Module,
         paths: &Paths,
     ) -> Result<(), elaboration::Diagnostic> {
+        self.reserve(root);
         self.progress.phase(ProgressPhase::Checking);
         let graph = self.inputs.graph;
         let mut steps = Vec::new();
@@ -241,11 +221,8 @@ impl Run<'_, '_> {
             boundary,
             |id| self.snapshot.source(&id.0).cloned(),
             |p| {
-                Some(
-                    self.inputs.graph.units[*self.inputs.graph.indices.get(p)?]
-                        .module
-                        .clone(),
-                )
+                let unit = &self.inputs.graph.units[*self.inputs.graph.indices.get(p)?];
+                Some((unit.module.clone(), unit.opening.clone()))
             },
         ) {
             if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
@@ -614,7 +591,7 @@ impl Database {
         progress: &mut crate::progress::Reporter,
     ) -> Arc<SemanticResult> {
         let schema = hash(&(
-            b"ordered-checked-closure-v3",
+            b"ordered-checked-closure-v4",
             env!("REF_SEMA_REVISION"),
             &options.configuration,
         ));
@@ -747,7 +724,6 @@ impl Database {
                     .collect();
                 let mut roots = Vec::new();
                 let mut imported = BTreeMap::new();
-                let demand = std::cell::OnceCell::new();
                 let force = options.force || options.collect_statistics || options.force_local;
                 for &i in &domain {
                     let package = &packages[i];
@@ -766,7 +742,7 @@ impl Database {
                         .filter(|p| p[0] == package.name)
                         .cloned()
                         .collect();
-                    let mut needed: Paths = all
+                    let needed: Paths = all
                         .iter()
                         .filter(|p| requested.contains(&graph.indices[*p]))
                         .cloned()
@@ -778,13 +754,6 @@ impl Database {
                             .retain(|p| p[0] != package.name || needed.contains(p));
                         imported.insert(&package.name, (build_keys[i], None));
                     } else {
-                        needed.extend(
-                            demand
-                                .get_or_init(|| resolved_demand(graph, &domain, targets))
-                                .iter()
-                                .filter(|path| path[0] == package.name)
-                                .cloned(),
-                        );
                         run.inputs.context = source_contexts[i];
                         let mut boundary = run.checker.artifact_boundary();
                         if needed.is_empty() {

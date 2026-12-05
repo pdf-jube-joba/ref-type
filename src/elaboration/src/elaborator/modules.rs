@@ -55,7 +55,9 @@ impl GlobalEnvironment {
                 (Some(*back_parent), None, calls)
             }
             ModuleInstantiatePath::FromRoot { calls } => (None, None, calls),
-            ModuleInstantiatePath::FromImport { import_name, calls } => {
+            ModuleInstantiatePath::FromImport {
+                import_name, calls, ..
+            } => {
                 let binding = self
                     .module_manager
                     .hir_import(&self.crate_env, import_name)
