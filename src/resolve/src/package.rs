@@ -74,6 +74,7 @@ pub struct PackageExport {
     allocations: Allocations,
     sites: [Vec<identities::Site>; 5],
     data: Resolver,
+    #[serde(with = "scope_checkpoint::package")]
     scopes: Vec<(ModuleId, Scope)>,
     scope_macros: Vec<(ModuleId, Vec<StoredMacro>, Vec<StoredMacro>)>,
     definitions: Vec<Arc<MacroDefinition>>,

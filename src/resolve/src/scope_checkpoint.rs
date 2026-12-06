@@ -40,13 +40,32 @@ impl StoredMacro {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Scopes<'a> {
+    Checkpoint(&'a [Scope]),
+    Package(&'a [(ModuleId, Scope)]),
+}
+
+impl<'a> Scopes<'a> {
+    fn iter(self) -> impl ExactSizeIterator<Item = &'a Scope> {
+        let len = match self {
+            Self::Checkpoint(scopes) => scopes.len(),
+            Self::Package(scopes) => scopes.len(),
+        };
+        (0..len).map(move |index| match self {
+            Self::Checkpoint(scopes) => &scopes[index],
+            Self::Package(scopes) => &scopes[index].1,
+        })
+    }
+}
+
 struct Rows<'a> {
-    scopes: &'a [Scope],
+    scopes: Scopes<'a>,
     definitions: &'a FxHashMap<*const MacroDefinition, usize>,
 }
 impl Serialize for Rows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.scopes.len()))?;
+        let mut sequence = serializer.serialize_seq(Some(self.scopes.iter().len()))?;
         let mut tables = [
             HashMap::new(),
             HashMap::new(),
@@ -144,6 +163,10 @@ impl<'de> Deserialize<'de> for RestoredRows {
 }
 
 pub(super) fn serialize<S: Serializer>(scopes: &[Scope], serializer: S) -> Result<S::Ok, S::Error> {
+    serialize_scopes(Scopes::Checkpoint(scopes), serializer)
+}
+
+fn serialize_scopes<S: Serializer>(scopes: Scopes<'_>, serializer: S) -> Result<S::Ok, S::Error> {
     let mut definitions = Vec::new();
     let mut indices = FxHashMap::default();
     for binding in scopes
@@ -210,4 +233,50 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
             },
         )
         .collect()
+}
+
+pub(super) mod package {
+    use super::*;
+
+    struct ModuleIds<'a>(&'a [(ModuleId, Scope)]);
+
+    impl Serialize for ModuleIds<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(|(id, _)| id))
+        }
+    }
+
+    struct PackageScopes<'a>(&'a [(ModuleId, Scope)]);
+
+    impl Serialize for PackageScopes<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize_scopes(Scopes::Package(self.0), serializer)
+        }
+    }
+
+    struct ScopeRows(Vec<Scope>);
+
+    impl<'de> Deserialize<'de> for ScopeRows {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            super::deserialize(deserializer).map(Self)
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(
+        scopes: &[(ModuleId, Scope)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (ModuleIds(scopes), PackageScopes(scopes)).serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(ModuleId, Scope)>, D::Error> {
+        let (ids, ScopeRows(scopes)): (Vec<ModuleId>, ScopeRows) =
+            Deserialize::deserialize(deserializer)?;
+        if ids.len() != scopes.len() {
+            return Err(serde::de::Error::custom("inconsistent package scope identities"));
+        }
+        Ok(ids.into_iter().zip(scopes).collect())
+    }
 }

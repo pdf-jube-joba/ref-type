@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type ArtifactOwner = [u8; 32];
 
-const ARTIFACT_VERSION: u32 = 8;
+const ARTIFACT_VERSION: u32 = 9;
 
 /// Source allocation ordinals have exact compact identities; structural values
 /// retain full SHA-256 labels. The variant separates the two identity domains.
@@ -1279,6 +1279,59 @@ mod tests {
         }",
         );
         assert_eq!(target.resolution.project().modules.len(), 4);
+    }
+
+    #[test]
+    fn package_roundtrip_keeps_specialized_lexical_scopes_distinct() {
+        let provider = r"\module Provider {
+            \inductive Bit: \Set := | zero: Bit | one: Bit;
+            \module Fixed(value: Bit) {
+                \definition selected: Bit := value;
+                \module Nested {
+                    \definition result: Bit := selected;
+                }
+            }
+        }";
+        let dependent = r"\module Choices {
+            \import {
+                @Provider[] \as Provider,
+                @Provider.Fixed[value := @Provider.Bit::zero] \as Zero,
+                @Provider.Fixed[value := @Provider.Bit::one] \as One,
+            };
+            \module Left {
+                \import { @Zero.Nested[] \as Choice };
+                \definition result: @Provider.Bit := @Choice.result;
+            }
+            \module Right {
+                \import { @One.Nested[] \as Choice };
+                \definition result: @Provider.Bit := @Choice.result;
+            }
+        }";
+        let checks = r"\module Consumer {
+            \import {
+                @Provider[] \as Provider,
+                @Choices[] \as Choices,
+                @Choices.Left[] \as Left,
+                @Choices.Right[] \as Right,
+            };
+            \definition left: @Left.result = @Provider.Bit::zero := \refl(@Provider.Bit::zero);
+            \definition right: @Right.result = @Provider.Bit::one := \refl(@Provider.Bit::one);
+        }";
+        let mut origin = PackageChecker::default();
+        let mut origin_catalog = ArtifactCatalog::default();
+        let provider = export(&mut origin, &mut origin_catalog, provider, 1);
+        let dependent = export(&mut origin, &mut origin_catalog, dependent, 2);
+        append(&mut origin, checks);
+
+        let mut restored = PackageChecker::default();
+        let mut catalog = ArtifactCatalog::default();
+        for artifact in [&provider, &dependent] {
+            (restored, catalog) = restored
+                .import_artifact_owned(artifact, catalog, |_| None)
+                .unwrap();
+        }
+        append(&mut restored, checks);
+        assert_eq!(restored.complete_prefix(), origin.complete_prefix());
     }
 
     #[test]
