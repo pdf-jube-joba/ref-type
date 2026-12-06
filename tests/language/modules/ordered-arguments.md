@@ -87,3 +87,32 @@ expect = "accept"
   \import { @Provider[witness := w].Child[] \as accepted };
 }
 ```
+
+## A dependent argument through a specialized child
+
+The application of the imported law uses the same carrier and ring index in each generated declaration, including the checks inside its argument type.
+
+```toml case
+id = "dependent-guard-keeps-specialized-ancestor"
+scope = "module"
+expect = "accept"
+```
+
+```ref
+\inductive Space[R: \Set, ring: R, X: \Set]: \Set := | tag: X -> Space;
+\structure Bundle[R: \Set, ring: R] := { Carrier: \Set, space: Space[R, ring, Carrier] };
+\structure Family[R: \Set, ring: R, I: \Set] := { Carrier: I -> \Set, space: \forall (x: I) -> Space[R, ring, Carrier x] };
+\module Provider(R: \Set, ring: R) {
+  \definition bundle[A: Bundle[R, ring]]: Bundle[R, ring] := Bundle[R, ring] { Carrier := A.Carrier, space := A.space };
+  \definition carrier[A: Bundle[R, ring]]: \Set := A.Carrier;
+  \definition keep[A: Bundle[R, ring]][x: carrier A]: carrier A := x;
+  \module Terms {
+    \definition law[A: Bundle[R, ring]][x: carrier (bundle A)]: keep (bundle A) x = x := \refl(x);
+  }
+}
+\module Consumer(R: \Set, ring: R, I: \Set, family: Family[R, ring, I]) {
+  \import { @Provider[R := R, ring := ring] \as P, @P.Terms[] \as T };
+  \definition bundle[x: I]: Bundle[R, ring] := Bundle[R, ring] { Carrier := family.Carrier x, space := family.space x };
+  \definition useLaw[x: I][a: family.Carrier x]: a = a := @T.law (bundle x) a;
+}
+```

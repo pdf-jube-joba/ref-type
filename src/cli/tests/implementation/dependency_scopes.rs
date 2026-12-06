@@ -510,3 +510,99 @@ fn prerequisite_queries_and_failure_diagnostics_follow_the_requested_scope() {
         assert_eq!(report["checking"]["package_writes"], 0);
     }
 }
+
+#[test]
+fn dependent_guards_keep_the_provider_instance_across_layouts_and_caches() {
+    let fixture = FixtureDirectory::new();
+    fixture.write("base/ref.toml", "[package]\nname='base'\n");
+    fixture.write("app/ref.toml", "[package]\nname='app'\n[dependencies]\nbase={path='../base'}\n");
+    fixture.write(
+        "base/src/root.ref",
+        r"\module Types; \module Provider(R: \Set, ring: R);",
+    );
+    fixture.write(
+        "base/src/Types.ref",
+        r"\inductive Space[R: \Set, ring: R, X: \Set]: \Set := | tag: X -> Space;
+        \structure Bundle[R: \Set, ring: R] := { Carrier: \Set, space: Space[R, ring, Carrier] };
+        \structure Family[R: \Set, ring: R, I: \Set] := {
+          Carrier: I -> \Set, space: \forall (x: I) -> Space[R, ring, Carrier x]
+        };",
+    );
+    let provider = r"\import { @Types[] \as T };
+        \definition bundle[A: @T.Bundle[R, ring]]: @T.Bundle[R, ring] :=
+          @T.Bundle[R, ring] { Carrier := A.Carrier, space := A.space };
+        \definition carrier[A: @T.Bundle[R, ring]]: \Set := A.Carrier;
+        \definition keep[A: @T.Bundle[R, ring]][x: carrier A]: carrier A := x;";
+    let terms = r"\definition law[A: @T.Bundle[R, ring]][x: carrier (bundle A)]:
+        keep (bundle A) x = x := \refl(x);";
+    fixture.write(
+        "base/src/Provider.ref",
+        &format!("{provider}\n\\module Terms;"),
+    );
+    fixture.write("base/src/Provider/Terms.ref", terms);
+    fixture.write(
+        "app/src/root.ref",
+        r"\import { base.Types[] \as T };
+        \module Consumer(R: \Set, ring, other: R, I: \Set, family: @T.Family[R, ring, I]);
+        \module Unchecked;",
+    );
+    let consumer = |ring: &str, argument_index: &str| {
+        format!(
+            r"\import {{
+                base.Provider[R := R, ring := {ring}] \as Parent,
+                @Parent.Terms[] \as Terms,
+              }};
+              \definition bundle[x: I]: @T.Bundle[R, ring] :=
+                @T.Bundle[R, ring] {{ Carrier := family.Carrier x, space := family.space x }};
+              \definition useLaw[x, y: I][a: family.Carrier x]: a = a :=
+                @Terms.law (bundle {argument_index}) a;
+              \infer useLaw;"
+        )
+    };
+    let proof = "app/src/Consumer.ref";
+    let sibling = "app/src/Unchecked.ref";
+    let valid = r"\definition id[P: \Prop][p: P]: P := p;";
+    let invalid = r"\definition invalid: \Prop := \Set;";
+    fixture.write(proof, &consumer("ring", "x"));
+    fixture.write(sibling, valid);
+    let run = |package: &str, cache: &str, scoped: bool| {
+        let mut args = vec!["--cache-dir", cache, "--diagnostics", "compact"];
+        if scoped {
+            args.extend(["--module", "app.Consumer", "--module-only"]);
+        }
+        fixture.check_with_report(&fixture.0.join(package), &args)
+    };
+    let (cold, cold_report) = run("app", "cold", true);
+    assert!(cold.status.success(), "{}", output_details(&cold));
+    let (provider_seed, _) = run("base", "provider-seed", false);
+    assert!(provider_seed.status.success(), "{}", output_details(&provider_seed));
+    fixture.write(sibling, invalid);
+    let (warm, warm_report) = run("app", "provider-seed", true);
+    assert!(warm.status.success(), "{}", output_details(&warm));
+    assert_eq!(warm.stdout, cold.stdout);
+    assert_eq!(warm_report["verified_modules"], cold_report["verified_modules"]);
+    assert_eq!(warm_report["checking"]["package_hits"], 1);
+    assert_eq!(
+        warm_report["checked_modules"],
+        serde_json::json!([["app"], ["app", "Consumer"]])
+    );
+    assert!(!run("app", "provider-seed", false).0.status.success());
+    for (case, ring, index) in [("ring", "other", "x"), ("index", "ring", "y")] {
+        fixture.write(proof, &consumer(ring, index));
+        let (warm, warm_report) = run("app", "provider-seed", true);
+        let (cold, cold_report) = run("app", &format!("cold-{case}"), true);
+        assert!(!warm.status.success() && !cold.status.success());
+        assert_eq!(warm.stderr, cold.stderr);
+        assert_eq!(warm_report["verified_modules"], cold_report["verified_modules"]);
+    }
+    fixture.write(proof, &consumer("ring", "x"));
+    fixture.write(sibling, valid);
+    fixture.write(
+        "base/src/Provider.ref",
+        &format!("{provider}\n\\module Terms {{ {terms} }}"),
+    );
+    let (inline, inline_report) = run("app", "inline", true);
+    assert!(inline.status.success(), "{}", output_details(&inline));
+    assert_eq!(inline.stdout, cold.stdout);
+    assert_eq!(inline_report["verified_modules"], cold_report["verified_modules"]);
+}

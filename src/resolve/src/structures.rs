@@ -314,6 +314,26 @@ impl Resolver {
         {
             return None;
         }
+        let calls = self.front_specialization_path(
+            *module,
+            substitutions,
+            *span,
+            !self.structure_values.contains_key(&name.1?),
+        )?;
+        Some(LocalAccess::Instantiated {
+            span: *span,
+            path: Box::new(ModuleInstantiatePath::FromRoot { calls }),
+            child: name.clone(),
+        })
+    }
+
+    fn front_specialization_path<T: Borrow<SExp>>(
+        &self,
+        module: ModuleId,
+        substitutions: &HashMap<BindingId, T>,
+        span: SourceSpan,
+        include_lexical_parameters: bool,
+    ) -> Option<Vec<ModuleCall>> {
         let scope = &self.scopes[module.0 as usize];
         let is_identity = |id, value: &SExp| {
             matches!(value,
@@ -343,8 +363,8 @@ impl Resolver {
         // Structure values specialize their fields through structure_value.
         // Ordinary references must also expose lexical parameters which have
         // no explicit entry in the selected namespace's argument environment.
-        if !changed && !self.structure_values.contains_key(&name.1?) {
-            let mut ancestor = Some(self.origins.get(module).copied().unwrap_or(*module));
+        if !changed && include_lexical_parameters {
+            let mut ancestor = Some(self.origins.get(&module).copied().unwrap_or(module));
             while let Some(current) = ancestor {
                 if let Some(parameters) = self.module_parameters.get(&current) {
                     for name in parameters.iter().flat_map(|bind| &bind.vars) {
@@ -362,7 +382,7 @@ impl Resolver {
         if !changed {
             return None;
         }
-        let mut current = self.origins.get(module).copied().unwrap_or(*module);
+        let mut current = self.origins.get(&module).copied().unwrap_or(module);
         let mut calls = Vec::new();
         while let Some(parent) = self.scopes[current.0 as usize].parent {
             let declaration = self
@@ -389,7 +409,7 @@ impl Resolver {
                                 module: current,
                                 access: name.clone(),
                                 display: name.0.clone(),
-                                span: *span,
+                                span: span,
                             },
                             parameters: Vec::new(),
                         }
@@ -403,11 +423,7 @@ impl Resolver {
             current = parent;
         }
         calls.reverse();
-        Some(LocalAccess::Instantiated {
-            span: *span,
-            path: Box::new(ModuleInstantiatePath::FromRoot { calls }),
-            child: name.clone(),
-        })
+        Some(calls)
     }
 
     pub(super) fn substitute_front_expression<T: Borrow<SExp>>(
@@ -431,6 +447,17 @@ impl Resolver {
                 && let Some(specialized) = self.respecialize_front_access(access, substitutions)
             {
                 *access = specialized;
+            } else if let SExp::ModuleInstance { path, .. } = node
+                && let ModuleInstantiatePath::FromModule { module, calls } = path.as_mut()
+                && let Some(mut prefix) = self.front_specialization_path(
+                    *module,
+                    substitutions,
+                    SourceSpan::default(),
+                    true,
+                )
+            {
+                prefix.append(calls);
+                **path = ModuleInstantiatePath::FromRoot { calls: prefix };
             }
         });
         expression
