@@ -1,13 +1,12 @@
 use crate::error::Error;
-use crate::module_loader::{DiskSource, SourceProvider, load_modules_in_scope};
+use crate::module_loader::{DiskSource, SourceProvider, load_package_root};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use syntax::syntax::{
-    Identifier, Module, ModuleBody, ModuleInstantiatePath, ModuleItem, SourceFile, SourceId,
-    SourceSpan,
+    Module, ModuleBody, ModuleInstantiatePath, ModuleItem, SourceFile, SourceId,
 };
 
 #[derive(Clone)]
@@ -150,11 +149,8 @@ impl Loader {
             named_dependencies.push((dependency.clone(), id));
         }
         let source = package.directory.join("src/root.ref");
-        let mut children =
-            load_modules_in_scope(&source, provider, std::slice::from_ref(&package.name))?;
-        for child in &mut children {
-            bind_dependencies(child, &available);
-        }
+        let mut package_root = load_package_root(&source, &package.name, provider)?;
+        bind_dependencies(&mut package_root, &available);
         fn source_ids(module: &Module, sources: &mut std::collections::BTreeSet<PathBuf>) {
             for source in [&module.source, &module.header_source]
                 .into_iter()
@@ -171,25 +167,8 @@ impl Loader {
             }
         }
         let mut sources = std::collections::BTreeSet::new();
-        for child in &children {
-            source_ids(child, &mut sources);
-        }
-        let items = children
-            .into_iter()
-            .map(|module| ModuleItem::ChildModule {
-                module: Box::new(module),
-            })
-            .collect::<Vec<_>>()
-            .into();
-        self.modules.push(Module {
-            name: Identifier(package.name.clone()),
-            parameters: Vec::new(),
-            body: ModuleBody::Inline(items),
-            span: SourceSpan { start: 0, end: 0 },
-            declaration_spans: Vec::new(),
-            source: None,
-            header_source: None,
-        });
+        source_ids(&package_root, &mut sources);
+        self.modules.push(package_root);
         let id = PackageId(self.packages.len());
         self.packages.push(PackageInfo {
             id,

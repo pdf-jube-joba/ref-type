@@ -7,7 +7,7 @@ use std::{
 };
 use syntax::{
     parse::{parse_module_items_from_source, parse_modules_from_source},
-    syntax::{Module, ModuleBody, ModuleItem, SourceFile, SourceId},
+    syntax::{Identifier, Module, ModuleBody, ModuleItem, SourceFile, SourceId},
 };
 
 const SOURCE_EXTENSION: &str = "ref";
@@ -52,14 +52,6 @@ pub fn load_modules(
     root_file: &Path,
     provider: &mut dyn SourceProvider,
 ) -> Result<Vec<Module>, crate::error::Error> {
-    load_modules_in_scope(root_file, provider, &[])
-}
-
-pub(crate) fn load_modules_in_scope(
-    root_file: &Path,
-    provider: &mut dyn SourceProvider,
-    scope: &[String],
-) -> Result<Vec<Module>, crate::error::Error> {
     if root_file.extension().and_then(|ext| ext.to_str()) != Some(SOURCE_EXTENSION) {
         return Err(Error::InvalidExtension {
             path: root_file.to_owned(),
@@ -71,18 +63,36 @@ pub(crate) fn load_modules_in_scope(
     for module in &mut modules {
         attach_source(module, &root_source);
     }
-    let source_root = root_file.parent().unwrap_or_else(|| Path::new("."));
-    let mut loader = ModuleLoader {
-        source_root,
-        provider,
-        loaded_files: HashMap::new(),
-        occurrences: HashMap::new(),
-    };
-
+    let mut loader = ModuleLoader::new(root_file, provider);
     for module in &mut modules {
-        loader.resolve_module(module, &[], scope)?;
+        loader.resolve_module(module, &[], &[])?;
     }
     Ok(modules)
+}
+
+pub(crate) fn load_package_root(
+    root_file: &Path,
+    name: &str,
+    provider: &mut dyn SourceProvider,
+) -> Result<Module, crate::error::Error> {
+    let source = provider.read(root_file)?;
+    let (mut items, declaration_spans) = provider.items(root_file)?;
+    for item in &mut items {
+        if let ModuleItem::ChildModule { module } = item {
+            attach_source(module, &source);
+        }
+    }
+    let mut loader = ModuleLoader::new(root_file, provider);
+    loader.resolve_children(&mut items, &[], &[name.to_owned()])?;
+    Ok(Module {
+        name: Identifier(name.to_owned()),
+        parameters: Vec::new(),
+        body: ModuleBody::Inline(items.into()),
+        span: Default::default(),
+        declaration_spans,
+        source: Some(source),
+        header_source: None,
+    })
 }
 
 struct ModuleLoader<'a> {
@@ -92,7 +102,16 @@ struct ModuleLoader<'a> {
     occurrences: HashMap<Vec<String>, usize>,
 }
 
-impl ModuleLoader<'_> {
+impl<'a> ModuleLoader<'a> {
+    fn new(root_file: &'a Path, provider: &'a mut dyn SourceProvider) -> Self {
+        Self {
+            source_root: root_file.parent().unwrap_or_else(|| Path::new(".")),
+            provider,
+            loaded_files: HashMap::new(),
+            occurrences: HashMap::new(),
+        }
+    }
+
     fn resolve_module(
         &mut self,
         module: &mut Module,
@@ -136,9 +155,22 @@ impl ModuleLoader<'_> {
         let ModuleBody::Inline(declarations) = &mut module.body else {
             unreachable!("external module body was resolved above")
         };
-        for declaration in std::sync::Arc::make_mut(declarations) {
+        self.resolve_children(
+            Arc::make_mut(declarations).as_mut_slice(),
+            &module_path,
+            &timing_path,
+        )
+    }
+
+    fn resolve_children(
+        &mut self,
+        declarations: &mut [ModuleItem],
+        module_path: &[String],
+        timing_path: &[String],
+    ) -> Result<(), crate::error::Error> {
+        for declaration in declarations {
             if let ModuleItem::ChildModule { module: child } = declaration {
-                self.resolve_module(child, &module_path, &timing_path)?;
+                self.resolve_module(child, module_path, timing_path)?;
             }
         }
 

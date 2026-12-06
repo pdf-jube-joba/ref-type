@@ -77,7 +77,7 @@ pub fn bind_roots<'a>(
         .iter()
         .map(|module| {
             let path = child_path(&[], &module.name.0, &mut occurrences);
-            let enclosing = if module.source.is_some() || module.span != Default::default() {
+            let enclosing = if module.header_source.is_some() || module.span != Default::default() {
                 vec![&siblings]
             } else {
                 Vec::new()

@@ -149,6 +149,80 @@ a = { path = "../a" }
 \module Main {}
 ```
 
+## Package root imports in child signatures
+
+An external child uses a dependency alias in its signature and a macro selected by the package opening in its body.
+
+```toml case
+id = "package-root-import-in-child-signature"
+scope = "package"
+expect = "accept"
+entry = "app"
+```
+
+```toml file=base/ref.toml
+[package]
+name = "base"
+```
+
+```ref file=base/src/root.ref
+\module Types {
+  \definition Truth: \Prop := \forall (P: \Prop) -> P -> P;
+  \macro retain($x) := $x;
+}
+```
+
+```toml file=app/ref.toml
+[package]
+name = "app"
+[dependencies]
+base = { path = "../base" }
+```
+
+```ref file=app/src/root.ref
+\import { base.Types[] \as T };
+\use { @T.retain \as keep };
+\module Child(p: @T.Truth);
+```
+
+```ref file=app/src/Child.ref
+\definition proof: @T.Truth := keep!{p};
+```
+
+## Package roots require manifest dependencies
+
+A package name from the workspace is outside the lexical scope of a sibling package.
+
+```toml case
+id = "package-root-sibling-without-dependency"
+scope = "workspace"
+expect = "reject"
+```
+
+```toml file=ref.toml
+[workspace]
+packages = ["base", "app"]
+```
+
+```toml file=base/ref.toml
+[package]
+name = "base"
+```
+
+```ref file=base/src/root.ref
+\module Types {}
+```
+
+```toml file=app/ref.toml
+[package]
+name = "app"
+```
+
+```ref file=app/src/root.ref
+\import { @base[].Types[] \as T };
+\module Child {}
+```
+
 ## External parameter inference
 
 An external module parameter retains an unresolved type.
