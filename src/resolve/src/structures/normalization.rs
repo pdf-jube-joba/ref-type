@@ -27,6 +27,22 @@ impl Resolver {
         }
     }
 
+    fn share_argument_holes(&self, argument: &mut SExp) {
+        let mut expansion = None;
+        let mut index = 0;
+        macros::walk_sexp_mut(argument, &mut |node| {
+            if let SExp::Meta { kind, .. } = node
+                && *kind == SurfaceMeta::Implicit
+            {
+                *kind = SurfaceMeta::Captured {
+                    expansion: *expansion.get_or_insert_with(|| self.fresh_hygiene()),
+                    index,
+                };
+                index += 1;
+            }
+        });
+    }
+
     fn apply_declaration_lambda(
         &mut self,
         function: &SExp,
@@ -994,6 +1010,9 @@ impl Resolver {
                 }
                 let mut supplied = parameters.clone();
                 supplied.extend(application_arguments(node).into_iter().cloned());
+                for argument in supplied.iter_mut().take(definition.inputs.len()) {
+                    self.share_argument_holes(argument);
+                }
                 {
                     let mut actual = Vec::new();
                     let mut checks = Vec::new();

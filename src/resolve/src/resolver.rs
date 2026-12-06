@@ -1703,22 +1703,22 @@ impl Resolver {
                 self.expand(argument)?;
                 if matches!(context, ImportContext::Opening) {
                     self.validate_opening_argument(argument)?;
-                }
-                // Check the supplied expression before expanding definitions:
-                // their internal inference holes belong to their own bodies.
-                let mut has_meta = false;
-                macros::walk_sexp_control(argument, &mut |node| {
-                    if matches!(node, SExp::Meta { .. }) {
-                        has_meta = true;
-                        false
-                    } else {
-                        true
+                    // Check the supplied expression before expanding definitions:
+                    // their internal inference holes belong to their own bodies.
+                    let mut has_meta = false;
+                    macros::walk_sexp_control(argument, &mut |node| {
+                        if matches!(node, SExp::Meta { .. }) {
+                            has_meta = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if has_meta {
+                        return Err(self.error(crate::error::Error::Invalid(
+                            crate::error::Invalid::ModuleArgumentsDoNotAllowInferenceHolesOr,
+                        )));
                     }
-                });
-                if has_meta {
-                    return Err(self.error(crate::error::Error::Invalid(
-                        crate::error::Invalid::ModuleArgumentsDoNotAllowInferenceHolesOr,
-                    )));
                 }
                 let mut template = false;
                 macros::walk_sexp_mut(argument, &mut |node| {

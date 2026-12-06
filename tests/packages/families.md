@@ -834,3 +834,49 @@ expect = "reject"
   \definition identity[j: J][x: family j]: (@F.bundle j).Carrier := x;
 }
 ```
+
+## Proof inference in an applied structure family
+
+An ordinary proof argument can contain a hole inferred from the function's parameter type, including when the resulting structure is specialized internally.
+
+```toml case
+id = "proof-inference-in-an-applied-structure-family"
+scope = "package"
+expect = "accept"
+```
+
+```ref file=src/root.ref
+\module Example(A: \Set, a: A) {
+  \structure Pointed := { Carrier: \Set, point: Carrier };
+  \structure Data[S: Pointed]: \Set := { apply: S.Carrier -> S.Carrier };
+  \structure Laws[S: Pointed, data: Data[S]]: \Prop := { preserves: data.apply S.point = S.point };
+  \definition Map[S: Pointed]: \Set := \Cast[Data[S]] ({ data: Data[S] \where Laws[S, data] });
+  \definition pointed: Pointed := Pointed { Carrier := A, point := a };
+  \definition create[S: Pointed][apply: S.Carrier -> S.Carrier][preserves: apply S.point = S.point]: Map S :=
+    \into[Data[S]](Data[S] { apply := apply }, Map S) \by {
+      Laws[S, Data[S] { apply := apply }] { preserves := preserves }
+    };
+  \definition reflexive[S: Pointed][x: S.Carrier]: x = x := \refl(x);
+  \definition identity: Map pointed := create pointed (\fun (x: A) => x) (reflexive pointed _);
+}
+```
+
+## Explicit imports require a supplied argument
+
+An opening import rejects a placeholder in place of a module argument.
+
+```toml case
+id = "opening-import-placeholder"
+scope = "package"
+expect = "reject"
+```
+
+```ref file=src/root.ref
+\module Model(A: \Set) {
+  \definition Carrier: \Set := A;
+}
+\module Client {
+  \import { @Model[A := _] \as Chosen };
+  \definition Carrier: \Set := @Chosen.Carrier;
+}
+```
