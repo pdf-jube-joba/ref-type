@@ -426,6 +426,27 @@ impl Resolver {
         Some(calls)
     }
 
+    fn respecialize_front_guard<T: Borrow<SExp>>(
+        &self,
+        path: &mut ModuleInstantiatePath,
+        substitutions: &HashMap<BindingId, T>,
+    ) -> bool {
+        let ModuleInstantiatePath::FromModule { module, calls } = path else {
+            return false;
+        };
+        let Some(mut prefix) = self.front_specialization_path(
+            *module,
+            substitutions,
+            SourceSpan::default(),
+            true,
+        ) else {
+            return false;
+        };
+        prefix.append(calls);
+        *path = ModuleInstantiatePath::FromRoot { calls: prefix };
+        true
+    }
+
     pub(super) fn substitute_front_expression<T: Borrow<SExp>>(
         &self,
         expression: &SExp,
@@ -447,17 +468,8 @@ impl Resolver {
                 && let Some(specialized) = self.respecialize_front_access(access, substitutions)
             {
                 *access = specialized;
-            } else if let SExp::ModuleInstance { path, .. } = node
-                && let ModuleInstantiatePath::FromModule { module, calls } = path.as_mut()
-                && let Some(mut prefix) = self.front_specialization_path(
-                    *module,
-                    substitutions,
-                    SourceSpan::default(),
-                    true,
-                )
-            {
-                prefix.append(calls);
-                **path = ModuleInstantiatePath::FromRoot { calls: prefix };
+            } else if let SExp::ModuleInstance { path, .. } = node {
+                self.respecialize_front_guard(path, substitutions);
             }
         });
         expression
@@ -559,18 +571,20 @@ impl Resolver {
                 && let Some(mut import) =
                     import_name.1.and_then(|id| self.imports.get(&id)).cloned()
             {
-                if let ModuleInstantiatePath::FromImport {
-                    calls, import_name, ..
-                } = path.as_mut()
-                    && let Some(base) = import_name.1.and_then(|id| self.imports.get(&id))
-                    && let Some(&module) = remapping.get(&base.target)
-                {
-                    **path = ModuleInstantiatePath::FromModule {
-                        module,
-                        calls: std::mem::take(calls),
-                    };
-                } else {
-                    remap_module_node(node, &remapping);
+                if !self.respecialize_front_guard(path, &substitutions) {
+                    if let ModuleInstantiatePath::FromImport {
+                        calls, import_name, ..
+                    } = path.as_mut()
+                        && let Some(base) = import_name.1.and_then(|id| self.imports.get(&id))
+                        && let Some(&module) = remapping.get(&base.target)
+                    {
+                        **path = ModuleInstantiatePath::FromModule {
+                            module,
+                            calls: std::mem::take(calls),
+                        };
+                    } else {
+                        remap_module_node(node, &remapping);
+                    }
                 }
                 if std::iter::once(&import.target)
                     .chain(import.remapping.iter().map(|(_, target)| target))

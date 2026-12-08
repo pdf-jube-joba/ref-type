@@ -89,3 +89,84 @@ fn namespace_arguments_specialize_their_nested_namespace_references() {
     });
     assert_eq!(charts, 1);
 }
+
+#[test]
+fn imported_signature_rebases_a_dependent_namespace_guard() {
+    let modules = syntax::parse::str_parse_modules(
+        r"
+        \module Provider(R: \Set, ring: R) {
+            \module Ops { \module Guard(A: \Set) {} }
+        }
+        \module Generic(R: \Set, ring: R) {
+            \import { @Provider[R := R, ring := ring].Ops[] \as Ops };
+            \definition value: \Set := R;
+        }
+        \module Consumer(A: \Set, a: A, B: \Set, b: B) {
+            \import { @Generic[R := A, ring := a] \as Left,
+                @Generic[R := B, ring := b] \as Right };
+        }
+        ",
+    )
+    .unwrap();
+    let mut session = Session::default();
+    for module in &modules {
+        session.append(module).unwrap();
+    }
+    let resolver = &mut session.resolver;
+    let generic = resolver.scopes[0].children["Generic"];
+    let consumer = resolver.scopes[0].children["Consumer"];
+    let operations = resolver.scopes[generic.0 as usize].imports["Ops"];
+    let import = resolver
+        .imports
+        .iter()
+        .find_map(|(&key, value)| (value.target == operations).then_some(key))
+        .unwrap();
+    let guard = SExp::ModuleInstance {
+        path: Box::new(ModuleInstantiatePath::FromModule {
+            module: operations,
+            calls: vec![(
+                Name("Guard".into(), None),
+                vec![(Name("A".into(), None), SExp::Sort(syntax::sort::Sort::Set(0)))],
+            )],
+        }),
+        import_name: Name("Ops".into(), Some(import)),
+    };
+
+    resolver.current = consumer;
+    for (alias, carrier, ring) in [("Left", "A", "a"), ("Right", "B", "b")] {
+        let selected = resolver.scopes[consumer.0 as usize].imports[alias];
+        let access = LocalAccess::Resolved {
+            module: selected,
+            access: Name(
+                "value".into(),
+                Some(resolver.scopes[selected.0 as usize].names["value"]),
+            ),
+            display: "value".into(),
+            span: SourceSpan::default(),
+        };
+        let SExp::ModuleInstance { path, .. } =
+            resolver.instantiate_front_expression(&guard, &access)
+        else {
+            panic!("expected a namespace guard");
+        };
+        let ModuleInstantiatePath::FromRoot { calls } = *path else {
+            panic!("guard retained the generic provider");
+        };
+        assert_eq!(
+            calls.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["Provider", "Ops", "Guard"]
+        );
+        for (argument, caller) in [("R", carrier), ("ring", ring)] {
+            let (_, value) = calls[0].1.iter().find(|(name, _)| name.0 == argument).unwrap();
+            let SExp::AccessPath {
+                access: LocalAccess::Resolved { access, .. },
+                ..
+            } = value
+            else {
+                panic!("expected a distinct caller binding");
+            };
+            assert_eq!(access.1, Some(resolver.scopes[consumer.0 as usize].names[caller]));
+        }
+        assert!(matches!(&calls[2].1[0].1, SExp::Sort(syntax::sort::Sort::Set(0))));
+    }
+}
