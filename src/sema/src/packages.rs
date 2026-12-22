@@ -794,7 +794,9 @@ impl Database {
                 &plan.output_scope,
             ));
             run.store_units = cache_enabled;
-            let mut retry_from_source = false;
+            let mut retry = None;
+            let mut rejected = BTreeSet::new();
+            let mut force_group = false;
             'verify: loop {
                 run.checker = PackageChecker::default();
                 run.catalog = ArtifactCatalog::default();
@@ -804,7 +806,8 @@ impl Database {
                     run.inputs.context = keys[index].0;
                     let package = &packages[index];
                     let root = &graph.roots[index];
-                    let force = retry_from_source
+                    let force = force_group
+                        || retry == Some(index)
                         || options.force
                         || options.collect_statistics
                         || (options.force_local && local.contains(&package.name));
@@ -836,7 +839,8 @@ impl Database {
                             if std::env::var_os("REF_TYPE_PROFILE_ENVIRONMENTS").is_some() {
                                 eprintln!("unusable cached package state: {message}");
                             }
-                            retry_from_source = true;
+                            force_group = !rejected.insert(index);
+                            retry = Some(index);
                             continue 'verify;
                         }
                     }

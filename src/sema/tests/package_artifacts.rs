@@ -142,6 +142,37 @@ fn diamond_warm_builds_import_checked_environments() {
 }
 
 #[test]
+fn rejected_environments_only_recheck_the_affected_providers() {
+    for broken in [&["left"][..], &["left", "right"][..]] {
+        let fixture = Fixture::new();
+        let snapshot = SourceSnapshot::read(fixture.diamond()).unwrap();
+        let cache = fixture.0.join("cache");
+        let expected = independent_result(&snapshot);
+        assert!(expected.is_success());
+        assert_eq!(Database::with_cache(&cache).check(&snapshot), expected);
+        let packages = records(&cache);
+        let store = ArtifactStore::new(cache.join("typed-units-v5"));
+        for &name in broken {
+            let mut manifest = packages[name].clone();
+            manifest.environment = packages["base"].environment.clone();
+            store.publish(&manifest).unwrap();
+        }
+        let mut repair = Database::with_cache(&cache);
+        assert_eq!(repair.check(&snapshot), expected);
+        assert_eq!(repair.stats().package_writes, broken.len());
+        assert_eq!(
+            repair.stats().checked_modules,
+            broken.len() * packages["left"].coverage.len()
+        );
+        assert!(repair.stats().package_hits >= packages.len() - broken.len());
+        let mut warm = Database::with_cache(&cache);
+        assert_eq!(warm.check(&snapshot), expected);
+        assert_eq!(warm.stats().checked_modules, 0);
+        assert_eq!(warm.stats().package_hits, packages.len());
+    }
+}
+
+#[test]
 fn manifest_without_typed_objects_cannot_skip_checking() {
     let fixture = Fixture::new();
     let snapshot = SourceSnapshot::read(fixture.diamond()).unwrap();
