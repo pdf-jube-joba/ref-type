@@ -72,7 +72,7 @@ impl StoredMacro {
 #[derive(Relocate, serde::Serialize, serde::Deserialize)]
 pub struct PackageExport {
     allocations: Allocations,
-    sites: [Vec<identities::Site>; 5],
+    sites: identities::Sites,
     data: Resolver,
     #[serde(with = "scope_checkpoint::package")]
     scopes: Vec<(ModuleId, Scope)>,
@@ -101,14 +101,36 @@ impl PackageExport {
     }
 
     pub fn semantic_ids(&self) -> impl Iterator<Item = (Identity, [u8; 32])> + '_ {
-        SPACES
-            .into_iter()
-            .zip(self.allocations.0.iter().zip(&self.sites))
-            .flat_map(|(space, (ids, sites))| {
-                ids.iter()
-                    .zip(sites)
-                    .map(move |(id, site)| (Identity::scalar(space, *id), site.digest()))
-            })
+        SPACES.into_iter().enumerate().flat_map(|(index, space)| {
+            self.allocations.0[index]
+                .iter()
+                .zip(self.sites.iter(index))
+                .map(move |(id, site)| (Identity::scalar(space, *id), site.digest()))
+        })
+    }
+    pub fn is_site_space(space: &str) -> bool {
+        SPACES.contains(&space)
+    }
+    pub fn validate_sites(&self) -> artifact::Result<()> {
+        if self
+            .allocations
+            .0
+            .iter()
+            .enumerate()
+            .any(|(space, ids)| ids.len() != self.sites.iter(space).len())
+        {
+            return Err(artifact::Error("invalid resolver site count".into()));
+        }
+        for ids in &self.allocations.0 {
+            let mut seen = FxHashSet::default();
+            if ids.iter().any(|&id| !seen.insert(id)) {
+                return Err(artifact::Error("duplicate resolver allocation".into()));
+            }
+        }
+        Ok(())
+    }
+    pub fn owned_modules(&self) -> impl Iterator<Item = ModuleId> + '_ {
+        self.allocations.0[0].iter().map(|&id| ModuleId(id as u32))
     }
     pub fn owned_ids(&self) -> Vec<Identity> {
         SPACES
@@ -348,13 +370,19 @@ impl Session {
         }
         let mut definitions: Vec<_> = definitions.into_values().collect();
         definitions.sort_by_key(|definition| definition.id.0);
+        let mut sites = identities::Sites::default();
+        let live = r.sites.borrow();
+        for (i, &end) in ends.iter().enumerate() {
+            let start = (boundary.counters[i] - u64::from(i == 0)) as usize;
+            let count = (end - boundary.counters[i]) as usize;
+            let selected = live.iter(i).skip(start).take(count);
+            if selected.len() != count {
+                return Err(artifact::Error("missing resolver sites".into()));
+            }
+            sites.extend(i, selected);
+        }
         Ok(PackageExport {
-            sites: std::array::from_fn(|i| {
-                let offset = u64::from(i == 0);
-                r.sites.borrow().entries[i]
-                    [(boundary.counters[i] - offset) as usize..(ends[i] - offset) as usize]
-                    .to_vec()
-            }),
+            sites,
             allocations: Allocations(std::array::from_fn(|i| {
                 (boundary.counters[i]..ends[i]).collect()
             })),
@@ -376,7 +404,7 @@ impl Session {
         let mut current = HashMap::new();
         for (index, space) in SPACES.iter().enumerate() {
             let offset = u64::from(index == 0);
-            for (ordinal, site) in sites.entries[index].iter().enumerate() {
+            for (ordinal, site) in sites.iter(index).enumerate() {
                 current.insert((*space, site.digest()), ordinal as u64 + offset);
             }
         }
@@ -421,6 +449,7 @@ impl Session {
         mut package: PackageExport,
         relocation: &mut Relocation,
     ) -> artifact::Result<()> {
+        package.validate_sites()?;
         package.relocate(relocation)?;
         let counters = self.counters();
         if !package.scopes.is_empty()
@@ -620,10 +649,8 @@ impl Session {
         Arc::make_mut(&mut r.scopes[0].children).extend(package.root_children);
         r.scopes
             .extend(package.scopes.into_iter().map(|(_, scope)| scope));
-        for (space, sites) in package.sites.into_iter().enumerate() {
-            for site in sites {
-                r.sites.get_mut().append(space, site);
-            }
+        for space in 0..SPACES.len() {
+            r.sites.get_mut().extend(space, package.sites.iter(space));
         }
         let data = package.data;
         r.declarations.extend(data.declarations);
@@ -699,6 +726,23 @@ mod tests {
         \definition unrelated[x: \Set]: \Set := x;
         \macro m($x) := (\fun (z: \Set) => $x);
     }";
+
+    #[test]
+    fn reject_missing_sites_and_duplicate_allocations() {
+        let mut package = append(&mut Session::default(), A);
+        let ids = &mut package.allocations.0[1];
+        assert!(ids.len() > 1);
+        ids[1] = ids[0];
+        assert_eq!(
+            package.validate_sites().unwrap_err().0,
+            "duplicate resolver allocation"
+        );
+        package.allocations.0[1].pop();
+        assert_eq!(
+            package.validate_sites().unwrap_err().0,
+            "invalid resolver site count"
+        );
+    }
 
     #[test]
     fn independent_packages_import_after_unrelated_allocations() {

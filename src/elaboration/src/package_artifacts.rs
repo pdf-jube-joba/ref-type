@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type ArtifactOwner = [u8; 32];
 
-const ARTIFACT_VERSION: u32 = 9;
+const ARTIFACT_VERSION: u32 = 10;
 
 /// Source allocation ordinals have exact compact identities; structural values
 /// retain full SHA-256 labels. The variant separates the two identity domains.
@@ -253,9 +253,12 @@ impl PackageArtifact {
             resolver.input,
             &mut resolver.references,
         )?;
+        resolver.resolver.validate_sites()?;
         Ok(resolver
             .references
-            .into_iter()
+            .iter()
+            .cloned()
+            .chain(resolver.site_references())
             .map(|(id, reference)| ((id.space().to_owned(), reference), id))
             .collect())
     }
@@ -289,6 +292,23 @@ struct ResolverObject {
     checked_steps: Vec<usize>,
     references: Vec<(Identity, Reference)>,
     resolver: resolve::PackageExport,
+}
+
+impl ResolverObject {
+    fn site_references(&self) -> impl Iterator<Item = (Identity, Reference)> + '_ {
+        self.resolver
+            .semantic_ids()
+            .take(if self.supplies_catalog { usize::MAX } else { 0 })
+            .map(|(id, digest)| {
+                (
+                    id,
+                    Reference {
+                        owner: self.input,
+                        local: Label::Digest(digest),
+                    },
+                )
+            })
+    }
 }
 
 fn builtin(identity: &Identity) -> bool {
@@ -582,9 +602,10 @@ impl PackageChecker {
         ] {
             relocation.insert(space, value, value)?;
         }
+        resolver.resolver.validate_sites()?;
         let mut seen = BTreeSet::new();
         for (identity, reference) in &resolver.references {
-            if !seen.insert(identity.clone()) {
+            if !seen.insert(identity) {
                 return Err(Error("duplicate portable identity".into()));
             }
             if let Some(runtime) = catalog.lookup(reference) {
@@ -595,6 +616,15 @@ impl PackageChecker {
                 )));
             }
         }
+        for (identity, reference) in resolver.site_references() {
+            if seen.contains(&identity) {
+                return Err(Error("duplicate portable identity".into()));
+            }
+            if let Some(runtime) = catalog.lookup(&reference) {
+                relocation.insert_identity(identity, runtime)?;
+            }
+        }
+        drop(seen);
         let mut own_order = resolver.resolver.order().to_vec();
         if resolved {
             self.resolution
@@ -610,6 +640,16 @@ impl PackageChecker {
         self.workspace
             .import_artifact(workspace, &mut relocation)
             .map_err(|e| Error(format!("import environment: {e}")))?;
+        if retain_catalog {
+            for (identity, reference) in resolver.site_references() {
+                let runtime = relocation
+                    .lookup(&identity)
+                    .ok_or_else(|| Error(format!("unreserved exported identity {identity:?}")))?;
+                if !resume {
+                    catalog.register(reference, runtime, Some(resolver.owner))?;
+                }
+            }
+        }
         if !resolved {
             self.resolution
                 .import_package(resolver.resolver, &mut relocation)?;
@@ -774,16 +814,7 @@ impl State<'_> {
             }
         }
         let workspace_phase = crate::profiling::Phase::start("artifact.export-workspace");
-        let source_modules = resolver
-            .owned_ids()
-            .into_iter()
-            .filter_map(|id| match id {
-                Identity::Scalar { space, value } if space == "resolve.module" => {
-                    Some(resolve::hir::ModuleId(value as u32))
-                }
-                _ => None,
-            })
-            .collect();
+        let source_modules = resolver.owned_modules().collect();
         let mut workspace = self.workspace.export_artifact(
             &boundary.workspace,
             &source_modules,
@@ -918,27 +949,17 @@ impl State<'_> {
         resolver.relocate(&mut relocation)?;
         workspace.relocate(&mut relocation)?;
         let source_modules: Vec<_> = resolver
-            .owned_ids()
-            .into_iter()
-            .filter_map(|identity| {
-                let Identity::Scalar { space, value } = identity else {
-                    return None;
-                };
-                (space == "resolve.module")
-                    .then(|| {
-                        workspace
-                            .modules
-                            .get(&resolve::hir::ModuleId(value as u32))
-                            .copied()
-                    })
-                    .flatten()
-            })
+            .owned_modules()
+            .filter_map(|module| workspace.modules.get(&module).copied())
             .collect();
         workspace.canonicalize(&source_modules)?;
         let mut header: Vec<_> = references
             .iter()
             .filter(|(identity, reference)| {
-                reference.owner != input || (retain_catalog && identity.space() != "expression")
+                reference.owner != input
+                    || (retain_catalog
+                        && identity.space() != "expression"
+                        && !resolve::PackageExport::is_site_space(identity.space()))
             })
             .map(|(identity, reference)| {
                 (
@@ -1031,13 +1052,20 @@ mod tests {
                 .iter()
                 .all(|(id, _)| id.space() != "expression")
         );
-        let mut references = resolver.references;
+        assert!(
+            resolver
+                .references
+                .iter()
+                .all(|(id, _)| !resolve::PackageExport::is_site_space(id.space()))
+        );
+        let mut references = resolver.references.clone();
         identity::restore_expression_references(&workspace.graph, resolver.input, &mut references)
             .unwrap();
         assert_eq!(
             references
                 .iter()
                 .map(|(_, reference)| *reference)
+                .chain(resolver.site_references().map(|(_, reference)| reference))
                 .collect::<BTreeSet<_>>(),
             catalog
                 .entries
@@ -1503,6 +1531,32 @@ mod tests {
                 .export_artifact([9; 32], &target_boundary, &mut target_catalog)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn reject_old_headers_and_explicit_duplicates_of_reconstructed_sites() {
+        let mut origin = PackageChecker::default();
+        let mut package = export(&mut origin, &mut ArtifactCatalog::default(), A, 1);
+        let mut resolver: ResolverObject = postcard::from_bytes(&package.resolver).unwrap();
+        let mut checker = PackageChecker::default();
+        let mut catalog = ArtifactCatalog::default();
+        resolver.version = ARTIFACT_VERSION - 1;
+        package.resolver = postcard::to_allocvec(&resolver).unwrap();
+        assert!(!package.matches_unit(resolver.input, resolver.owner));
+        assert!(
+            checker
+                .import_artifact(&package, &mut catalog, |_| None)
+                .is_err()
+        );
+        resolver.version = ARTIFACT_VERSION;
+        let duplicate = resolver.site_references().next().unwrap();
+        resolver.references.push(duplicate);
+        package.resolver = postcard::to_allocvec(&resolver).unwrap();
+        let error = checker
+            .import_artifact(&package, &mut catalog, |_| None)
+            .unwrap_err();
+        assert_eq!(error.0, "duplicate portable identity");
+        assert!(catalog.entries.is_empty());
     }
 
     #[test]
