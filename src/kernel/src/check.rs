@@ -1902,7 +1902,7 @@ impl<'a> Checker<'a> {
         }
         let result_sort = local.formation(motive.body)?;
         let permitted = match (spec.sort, result_sort) {
-            (Sort::Base(BaseSort::Set(i)), Sort::Base(BaseSort::Set(j))) => i <= j,
+            (Sort::Base(BaseSort::Set(_)), Sort::Base(BaseSort::Set(_))) => true,
             (_, Sort::Base(BaseSort::Prop))
             | (
                 Sort::Base(BaseSort::Set(_)) | Sort::Upper(BaseSort::Prop),

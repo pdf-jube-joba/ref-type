@@ -1989,7 +1989,7 @@ fn open_induction_motive_sort_boundaries_and_subject_reduction() {
     for (source_sort, target_sort, singleton, allowed) in [
         (Sort::Base(Set(0)), Sort::Base(Set(0)), false, true),
         (Sort::Base(Set(0)), Sort::Base(Set(1)), false, true),
-        (Sort::Base(Set(1)), Sort::Base(Set(0)), false, false),
+        (Sort::Base(Set(1)), Sort::Base(Set(0)), false, true),
         (Sort::Base(Set(0)), Sort::Base(Prop), false, true),
         (Sort::Base(Set(0)), Sort::Upper(Prop), false, true),
         (Sort::Base(Prop), Sort::Base(Prop), false, true),

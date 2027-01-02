@@ -420,3 +420,45 @@ name = "PowerSetRecursiveField"
 ```ref
 \inductive D: \Set(0) := | mk: \Pow (D) -> D;
 ```
+
+## Elimination into a smaller Set universe
+
+A predicative Set-valued inductive can return a Set-valued motive at any level. This tree stores a small set and has one recursive child per element. Its depth function follows the selected child, and both constructor equations hold definitionally.
+
+```toml case
+id = "downward-set-elimination"
+scope = "module"
+expect = "accept"
+name = "DownwardElimination"
+```
+
+```ref
+\inductive Nat: \Set(0) := | zero: Nat | succ: Nat -> Nat;
+\inductive Tree: \Set(1) :=
+  | leaf: Tree
+  | node: \forall (A: \Set(0)) -> A -> (A -> Tree) -> Tree;
+\definition depth: Tree -> Nat :=
+  \induction (t: Tree) \return Nat \with {
+    | leaf: Nat::zero
+    | node: \fun (A: \Set(0)) (a: A) (children: A -> Tree) (ih: A -> Nat) => Nat::succ (ih a)
+  };
+\definition leafEquation: depth Tree::leaf = Nat::zero := \refl(Nat::zero);
+\definition nodeEquation[A: \Set(0)] [a: A] [children: A -> Tree]:
+  depth (Tree::node A a children) = Nat::succ (depth (children a)) :=
+    \refl(Nat::succ (depth (children a)));
+```
+
+## Constructor universe remains bounded
+
+The elimination rule does not permit a small inductive carrier to store data from a larger universe. The constructor below would store an arbitrary small set in an element of a small carrier, so its declaration remains invalid.
+
+```toml case
+id = "constructor-universe-bound"
+scope = "module"
+expect = "reject"
+name = "ConstructorUniverseBound"
+```
+
+```ref
+\inductive Small: \Set(0) := | pack: \forall (A: \Set(0)) -> Small;
+```
