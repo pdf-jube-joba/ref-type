@@ -485,7 +485,9 @@ name = "KindMotive"
 
 ## Propositional singleton does not change allowed elimination sorts
 
-A constructor without fields does not grant a proposition a data-valued eliminator.
+This is a deliberate calculus restriction, not merely a temporary implementation limitation. An inductive source of sort `Prop` may eliminate only into `Prop`. Do not introduce a singleton-elimination exception, including one based on a single constructor, absence of recursive fields, or proof-only constructor arguments (as in Coq). Do not introduce an exception for empty propositions either. The policy also applies to kind-valued motives: `PropKind` is not `Prop`.
+
+These regressions protect the elimination boundary without requiring a full derivation of a contradiction. A constructor without fields does not grant a proposition a data-valued eliminator.
 
 ```toml case
 id = "prop-singleton-to-set-kind-rejected"
@@ -499,4 +501,125 @@ name = "PropSingletonSort"
 \inductive Unit: \Set := | unit: Unit;
 \definition carrier[w: Witness]: \Set :=
   \match w \in Witness \return \Set \with { | witness: Unit };
+```
+
+## A proposition cannot have a proposition-valued type projection
+
+Even returning a fixed proposition with no dependency on the constructor payload requires a `PropKind` motive, which is forbidden for a `Prop` source.
+
+```toml case
+id = "prop-singleton-to-prop-kind-rejected"
+scope = "module"
+expect = "reject"
+name = "PropSingletonKind"
+```
+
+```ref
+\inductive Witness: \Prop := | witness: Witness;
+\definition result[P: \Prop][w: Witness]: \Prop :=
+  \match w \in Witness \return \Prop \with { | witness: P };
+```
+
+## Proof-only constructor fields do not grant elimination into Set
+
+The constructor only takes a proof of an already fixed proposition. The data result is constant. Neither property creates an exception to the elimination rule.
+
+```toml case
+id = "prop-proof-only-to-set-rejected"
+scope = "module"
+expect = "reject"
+name = "PropProofOnlySet"
+```
+
+```ref
+\inductive Unit: \Set := | unit: Unit;
+\inductive Witness[P: \Prop]: \Prop := | witness: P -> Witness;
+\definition result[P: \Prop][w: Witness[P]]: Unit :=
+  \match w \in Witness \return Unit \with { | witness proof: Unit::unit };
+```
+
+## Proof-only constructor fields do not grant elimination into SetKind
+
+A singleton with only proof fields cannot select a set, including a constant set.
+
+```toml case
+id = "prop-proof-only-to-set-kind-rejected"
+scope = "module"
+expect = "reject"
+name = "PropProofOnlySetKind"
+```
+
+```ref
+\inductive Unit: \Set := | unit: Unit;
+\inductive Witness[P: \Prop]: \Prop := | witness: P -> Witness;
+\definition result[P: \Prop][w: Witness[P]]: \Set :=
+  \match w \in Witness \return \Set \with { | witness proof: Unit };
+```
+
+## Proof-only constructor fields do not grant elimination into PropKind
+
+A proof of a proposition and a proposition itself have different sorts. The source sort, not the constructor field sort, controls elimination.
+
+```toml case
+id = "prop-proof-only-to-prop-kind-rejected"
+scope = "module"
+expect = "reject"
+name = "PropProofOnlyPropKind"
+```
+
+```ref
+\inductive Witness[P: \Prop]: \Prop := | witness: P -> Witness;
+\definition result[P: \Prop][w: Witness[P]]: \Prop :=
+  \match w \in Witness \return \Prop \with { | witness proof: P };
+```
+
+## Proof-only constructor fields can eliminate into Prop
+
+The same inductive declaration is valid, and its ordinary propositional elimination remains valid.
+
+```toml case
+id = "prop-proof-only-to-prop-accepted"
+scope = "module"
+expect = "accept"
+name = "PropProofOnlyProp"
+```
+
+```ref
+\inductive Witness[P: \Prop]: \Prop := | witness: P -> Witness;
+\definition result[P: \Prop][w: Witness[P]]: P :=
+  \match w \in Witness \return P \with { | witness proof: proof };
+```
+
+## A proposition-valued field does not grant PropKind elimination
+
+The historical inconsistency involved elimination from a proposition containing a proposition-valued field. Guard the relevant sort boundary directly: even a constant motive result independent of the stored proposition must be rejected. The declaration itself is not the error, and this test does not establish or use a contradiction.
+
+```toml case
+id = "prop-proposition-field-to-prop-kind-rejected"
+scope = "module"
+expect = "reject"
+name = "PropPropositionField"
+```
+
+```ref
+\inductive Witness: \Prop := | witness: \forall (Q: \Prop) -> Witness;
+\definition result[P: \Prop][w: Witness]: \Prop :=
+  \match w \in Witness \return \Prop \with { | witness q: P };
+```
+
+## Empty propositions do not grant an exception either
+
+The same elimination restriction applies when there are no constructors.
+
+```toml case
+id = "prop-empty-to-set-rejected"
+scope = "module"
+expect = "reject"
+name = "PropEmptySet"
+```
+
+```ref
+\inductive Empty: \Prop := ;
+\inductive Unit: \Set := | unit: Unit;
+\definition result[e: Empty]: Unit := \match e \in Empty \return Unit \with {};
 ```
