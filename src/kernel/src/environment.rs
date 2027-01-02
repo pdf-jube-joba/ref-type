@@ -400,6 +400,12 @@ impl Environment {
             return Ok(());
         }
         let e = self.whnf(expression)?;
+        if !self.contains_inductive(e, target)? {
+            return Ok(());
+        }
+        if !positive {
+            return Err(crate::error::Error::InductiveOccursInANonStrictlyPositivePosition);
+        }
         // An indexed recursive occurrence is positive at the head; its indices
         // and parameters must themselves be free of the inductive being defined.
         let mut head = e;
@@ -417,31 +423,16 @@ impl Environment {
         } = self.arena.get(head)
             && inductive == target
         {
-            if !positive {
-                return Err(crate::error::Error::InductiveOccursInANonStrictlyPositivePosition);
-            }
             for argument in arguments.into_iter().chain(parameters) {
                 self.check_positive(argument, target, false)?;
             }
             return Ok(());
         }
-        let inductive = match self.arena.get(e) {
-            Node::IndType { inductive, .. } => Some(inductive == target),
-            _ => None,
-        };
-        if inductive == Some(true) && !positive {
-            return Err(crate::error::Error::InductiveOccursInANonStrictlyPositivePosition);
-        }
         if let Node::Product { domain, body, .. } = self.arena.get(e) {
             self.check_positive(domain, target, false)?;
-            return self.check_positive(body, target, positive);
+            return self.check_positive(body, target, true);
         }
-        let positive =
-            positive && inductive != Some(false) && !matches!(self.arena.get(e), Node::App { .. });
-        for (child, _) in self.arena.children(e) {
-            self.check_positive(child, target, positive)?;
-        }
-        Ok(())
+        Err(crate::error::Error::InductiveOccursInANonStrictlyPositivePosition)
     }
     pub(crate) fn singleton_elimination(
         &self,

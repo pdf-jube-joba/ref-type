@@ -405,3 +405,18 @@ parameters = '''A, B: \Set, a: A, b: B'''
 \definition choose[c: Choice]: A :=
   \match c \in Choice \return A \with { | left: a | right: b };
 ```
+
+## Recursive fields under powerset
+
+Recursive fields must reduce to an application of the declared inductive type, possibly under ordinary dependent products whose domains do not contain the inductive type. A powerset of the recursive type is outside this supported grammar; permitting it would encode every subset of the carrier as an element of the carrier and admit a diagonal contradiction.
+
+```toml case
+id = "powerset-recursive-field"
+scope = "module"
+expect = "reject"
+name = "PowerSetRecursiveField"
+```
+
+```ref
+\inductive D: \Set(0) := | mk: \Pow (D) -> D;
+```
