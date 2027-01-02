@@ -1902,13 +1902,14 @@ impl<'a> Checker<'a> {
         }
         let result_sort = local.formation(motive.body)?;
         let permitted = match (spec.sort, result_sort) {
-            (Sort::Base(BaseSort::Set(_)), Sort::Base(BaseSort::Set(_))) => true,
-            (_, Sort::Base(BaseSort::Prop))
-            | (
-                Sort::Base(BaseSort::Set(_)) | Sort::Upper(BaseSort::Prop),
-                Sort::Upper(BaseSort::Prop),
+            (
+                Sort::Base(BaseSort::Set(_)) | Sort::Upper(BaseSort::Set(_)),
+                Sort::Base(BaseSort::Set(_) | BaseSort::Prop)
+                | Sort::Upper(BaseSort::Set(_) | BaseSort::Prop),
             ) => true,
-            _ => self.env.singleton_elimination(inductive)?,
+            (_, Sort::Base(BaseSort::Prop))
+            | (Sort::Upper(BaseSort::Prop), Sort::Upper(BaseSort::Prop)) => true,
+            _ => false,
         };
         if !permitted {
             return Err(crate::error::Error::ForbiddenLargeElimination);

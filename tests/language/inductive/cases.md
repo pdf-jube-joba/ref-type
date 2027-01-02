@@ -462,3 +462,41 @@ name = "ConstructorUniverseBound"
 ```ref
 \inductive Small: \Set(0) := | pack: \forall (A: \Set(0)) -> Small;
 ```
+
+## Set-valued data supports kind-valued elimination
+
+The result may be a type even when the inductive has several constructors.
+
+```toml case
+id = "set-kind-motive-with-two-constructors"
+scope = "module"
+expect = "accept"
+name = "KindMotive"
+```
+
+```ref
+\inductive Bit: \Set := | zero: Bit | one: Bit;
+\inductive Unit: \Set := | unit: Unit;
+\definition carrier[b: Bit]: \Set :=
+  \match b \in Bit \return \Set \with { | zero: Unit | one: Bit };
+\check Unit::unit: carrier Bit::zero;
+\check Bit::one: carrier Bit::one;
+```
+
+## Propositional singleton does not change allowed elimination sorts
+
+A constructor without fields does not grant a proposition a data-valued eliminator.
+
+```toml case
+id = "prop-singleton-to-set-kind-rejected"
+scope = "module"
+expect = "reject"
+name = "PropSingletonSort"
+```
+
+```ref
+\inductive Witness: \Prop := | witness: Witness;
+\inductive Unit: \Set := | unit: Unit;
+\definition carrier[w: Witness]: \Set :=
+  \match w \in Witness \return \Set \with { | witness: Unit };
+```

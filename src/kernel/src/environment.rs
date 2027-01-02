@@ -434,26 +434,6 @@ impl Environment {
         }
         Err(crate::error::Error::InductiveOccursInANonStrictlyPositivePosition)
     }
-    pub(crate) fn singleton_elimination(
-        &self,
-        id: InductiveId,
-    ) -> Result<bool, crate::error::Error> {
-        let spec = self
-            .inductives
-            .get(&id)
-            .ok_or(crate::error::Error::UnknownInductive)?;
-        if spec.constructors.len() != 1 || !matches!(self.arena.get(spec.arity), Node::Sort(_)) {
-            return Ok(false);
-        }
-        let mut ty = spec.constructors[0];
-        while let Node::Product { domain, body, .. } = self.arena.get(ty) {
-            if self.contains_inductive(domain, id)? {
-                return Ok(false);
-            }
-            ty = body;
-        }
-        Ok(true)
-    }
     pub fn register_inductive(
         &mut self,
         id: InductiveId,

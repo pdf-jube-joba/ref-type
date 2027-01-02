@@ -1985,19 +1985,27 @@ fn open_induction_motive_traversal_preserves_telescope_scope() {
 fn open_induction_motive_sort_boundaries_and_subject_reduction() {
     use crate::{environment::InductiveSpec, ids::InductiveId, reduction::convertible};
     use BaseSort::{Prop, Set};
-    // The motive body's classifier is the elimination target sort.
-    for (source_sort, target_sort, singleton, allowed) in [
-        (Sort::Base(Set(0)), Sort::Base(Set(0)), false, true),
-        (Sort::Base(Set(0)), Sort::Base(Set(1)), false, true),
-        (Sort::Base(Set(1)), Sort::Base(Set(0)), false, true),
-        (Sort::Base(Set(0)), Sort::Base(Prop), false, true),
-        (Sort::Base(Set(0)), Sort::Upper(Prop), false, true),
-        (Sort::Base(Prop), Sort::Base(Prop), false, true),
-        (Sort::Base(Prop), Sort::Upper(Prop), false, false),
-        (Sort::Base(Prop), Sort::Upper(Prop), true, true),
-        (Sort::Base(Set(0)), Sort::Upper(Set(0)), false, false),
-        (Sort::Base(Set(0)), Sort::Upper(Set(0)), true, true),
-    ] {
+    let sorts = [
+        Sort::Base(Set(0)),
+        Sort::Base(Set(1)),
+        Sort::Upper(Set(0)),
+        Sort::Upper(Set(1)),
+        Sort::Base(Prop),
+        Sort::Upper(Prop),
+    ];
+    for (source_sort, target_sort, singleton) in sorts.into_iter().flat_map(|source| {
+        sorts.into_iter().flat_map(move |target| {
+            [false, true]
+                .into_iter()
+                .map(move |singleton| (source, target, singleton))
+        })
+    }) {
+        let allowed = match source_sort {
+            Sort::Base(Set(_)) | Sort::Upper(Set(_)) => true,
+            Sort::Base(Prop) => target_sort == Sort::Base(Prop),
+            Sort::Upper(Prop) => target_sort.base() == Prop,
+            _ => unreachable!(),
+        };
         let mut env = Environment::new();
         let a = env.arena().clone();
         let source_id = InductiveId(0);
@@ -2010,7 +2018,7 @@ fn open_induction_motive_sort_boundaries_and_subject_reduction() {
             source_id,
             InductiveSpec {
                 parameters: vec![],
-                arity: a.sort(source_sort),
+                arity: a.sort(Sort::Base(source_sort.base())),
                 constructors: vec![source; count],
                 sort: source_sort,
             },
